@@ -23,7 +23,8 @@ Steps (in order)
 6. l2-quality — ``l2_quality_sweep.py``           test-residue sweep
 7. l2-capacity — ``l2_capacity.py``                global L2 cap sweep
 8. backup-retention — ``backup_retention.py``      prune old backups
-9. health  — ``memory_health_report.py``          health report
+9. kb-gate — ``kb_eval_acceptance_gate.py``       acceptance baseline gate
+10. health  — ``memory_health_report.py``         health report
 
 Each step is failure-isolated: a failing step is reported but the remaining
 steps still run.  The wrapper exits non-zero if any step failed (so the cron
@@ -39,6 +40,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -98,6 +100,7 @@ STEPS: List[Step] = [
     Step("l2-capacity", "l2_capacity.py", (), supports_dry_run=True),
     Step("backup-retention", "backup_retention.py",
          ("--apply", "--yes"), supports_dry_run=True),
+    Step("kb-gate", "kb_eval_acceptance_gate.py", (), supports_dry_run=True),
     Step("health", "memory_health_report.py", (), supports_dry_run=False),
 ]
 
@@ -149,6 +152,47 @@ def _python_executable() -> str:
     return sys.executable
 
 
+def _kb_gate_preflight(step: Step, env: Dict[str, str]) -> str | None:
+    """Return a skip reason when the acceptance gate cannot honestly run.
+
+    ``kb_eval --set B --baseline`` needs production store data plus a private
+    entity map. A fresh install or CI has neither; failing daily maintenance in
+    that state would train operators to ignore the cron. The wrapper therefore
+    skips with an explicit reason, while ``kb_eval`` remains a hard gate once
+    its prerequisites exist.
+    """
+    if step.script != "kb_eval_acceptance_gate.py":
+        return None
+    home = str(env.get("HERMES_HOME") or "").strip()
+    if not home:
+        return "HERMES_HOME is not set"
+    config_path = Path(home).expanduser() / "governed_memory.json"
+    if not config_path.is_file():
+        return f"governed_memory.json not found at {config_path}"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # silent-ok: value-fallback — preflight falls back to SKIP
+        return f"cannot read governed_memory.json: {type(exc).__name__}"
+    if not isinstance(config, dict):
+        return "governed_memory.json is not an object"
+    embedding = config.get("embedding") or {}
+    reranking = config.get("reranking") or {}
+    key_env = str(embedding.get("api_key_env") or "").strip()
+    if not key_env or not env.get(key_env):
+        return f"embedding key env {key_env or '<unset>'} is not available"
+    if not reranking.get("enabled"):
+        return "reranking.enabled is false"
+    title_map = Path(home).expanduser() / "evals" / "entity_map.json"
+    if not title_map.is_file():
+        return f"private title map not found at {title_map}"
+    gold = REPO / "evals" / "retrieval_gold.acceptance.json"
+    baseline = REPO / "evals" / "baseline.acceptance.json"
+    for path in (gold, baseline):
+        if not path.is_file():
+            return f"acceptance asset missing: {path}"
+    return None
+
+
 def _run_step(step: Step, dry_run: bool, env: Dict[str, str]) -> StepOutcome:
     """Run one step as an isolated subprocess.  Never raises."""
     script_path = SCRIPTS_DIR / step.script
@@ -168,6 +212,13 @@ def _run_step(step: Step, dry_run: bool, env: Dict[str, str]) -> StepOutcome:
                 label=step.label, skipped=True, ok=True, returncode=0,
                 duration=0.0, stdout="(dry-run: step has no --dry-run flag, skipped)",
             )
+
+    skip_reason = _kb_gate_preflight(step, env)
+    if skip_reason:
+        return StepOutcome(
+            label=step.label, skipped=True, ok=True, returncode=0,
+            duration=0.0, stdout=f"(skipped: {skip_reason})",
+        )
 
     cmd = [_python_executable(), str(script_path), *args]
     started = time.monotonic()

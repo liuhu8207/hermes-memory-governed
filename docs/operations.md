@@ -45,6 +45,14 @@ deployed copy cannot infer the checkout from its own path. Set `source_repo` in
 and clears the gateway's inherited `PYTHONPATH`/`PYTHONHOME` so the repo venv
 does not load incompatible compiled wheels.
 
+The daily wrapper also runs `kb-gate` (`kb_eval_acceptance_gate.py`): the B-set
+acceptance baseline, including `mean_precision_at_k`. It is a hard failure once
+the production prerequisites exist (private `$HERMES_HOME/evals/entity_map.json`,
+`embedding.api_key_env`, reranker enabled, and the committed B-set/baseline).
+On a fresh install without those private inputs it skips explicitly instead of
+turning a missing deployment asset into a red maintenance run. `--dry-run`
+prints the resolved command and never calls the vector store or network.
+
 ## Destructive Maintenance — Safety Gates
 
 These scripts delete or rewrite data. Each one refuses rather than guessing, so
@@ -130,7 +138,7 @@ current version. It also prunes `kb_notes.bak_*` table backups to
 
 `evals/retrieval_gold.seed.json` is a curated set of realistic queries
 (positives with expected notes, plus negative queries that should return
-nothing). It measures P@1, recall@5, MRR and the negative false-positive rate.
+nothing). It measures P@1, recall@5, MRR, mean precision@k and the negative false-positive rate.
 
 There are three sets and they have **different jobs** (see
 [`evals/README.md`](../evals/README.md) and

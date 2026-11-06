@@ -716,6 +716,10 @@ def _validate_numeric_fields(config: GovernedMemoryConfig) -> None:
 
 def _apply_dict_to_config(config: GovernedMemoryConfig, raw: dict) -> None:
     """Apply a raw dict to config dataclass fields."""
+    if "decision" in raw:
+        logger.warning(
+            "Config key 'decision' is deprecated and ignored; remove it from governed_memory.json"
+        )
     for key, value in raw.items():
         if hasattr(config, key):
             attr = getattr(config, key)

@@ -36,7 +36,16 @@ python scripts/kb_eval.py --gold evals/retrieval_gold.acceptance.json --set B \
 ```
 
 `--baseline` exits non-zero when a metric drops more than `--max-drop`
-(default 0.02) or when the negative false-positive rate rises.
+(default 0.02) or when the negative false-positive rate rises. `METRIC_KEYS` now
+includes `mean_precision_at_k`, so a baseline missing that field is rejected
+rather than silently ignored; regenerate it with `--save-baseline` after an
+intentional metric change.
+
+Daily maintenance runs the B-set gate through
+`scripts/kb_eval_acceptance_gate.py`. It supplies the private entity map from
+`$HERMES_HOME/evals/entity_map.json`, which is intentionally not committed. If
+that map, the embedding key, or the reranker configuration is absent, the daily
+wrapper reports `kb-gate` as skipped with the reason instead of failing.
 
 ## The floor rule (calibration set A)
 

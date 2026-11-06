@@ -71,6 +71,7 @@ def audit(vault: Path) -> dict:
     )
     return {
         "ok": True,
+        "scope": "live_notes_only",
         "notes": len(notes),
         "live_notes": len(live),
         "orphans": orphans,

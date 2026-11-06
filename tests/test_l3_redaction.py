@@ -100,3 +100,38 @@ def test_search_l3_redacts_legacy_rows(hermes_home, monkeypatch):
     assert hits
     assert secret not in hits[0]["content"]
     assert "[REDACTED" in hits[0]["content"]
+
+
+def test_search_l3_applies_per_session_cap(hermes_home, monkeypatch):
+    db = hermes_home / "memory" / "l3" / "l3.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "session_id TEXT, role TEXT, content TEXT, timestamp REAL, metadata TEXT, hash TEXT)"
+    )
+    conn.execute(
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(content, role, session_id, timestamp)"
+    )
+    for session, count in (("large", 6), ("small", 3)):
+        for index in range(count):
+            content = f"archive marker {session} {index}"
+            cur = conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) "
+                "VALUES (?,?,?,?)", (session, "user", content, float(index)))
+            conn.execute(
+                "INSERT INTO messages_fts (rowid, content, role, session_id, timestamp) "
+                "VALUES (?,?,?,?,?)",
+                (cur.lastrowid, content, "user", session, float(index)))
+    conn.commit()
+    conn.close()
+    (hermes_home / "governed_memory.json").write_text(
+        '{"recall":{"l3_max_per_session":2}}', encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    import memory_cli
+    hits = memory_cli.search_l3("archive marker", 5)
+    sessions = [hit["session_id"] for hit in hits]
+    assert sessions.count("large") == 2
+    assert sessions.count("small") == 2
+    assert len(hits) == 4
+    assert memory_cli.search_l3("archive marker", 0) == []

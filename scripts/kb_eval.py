@@ -75,8 +75,10 @@ SET_ROLE_HINT = {
     "acceptance": "验收集：只用于报结果与 --baseline 闸门",
     "smoke": "冒烟集：只证明通道活着，不是记分板，不许当基线",
 }
-#: 参与比较的四个指标（P@1 / R@5 / MRR / FPR）。
-METRIC_KEYS = ("p_at_1", "recall_at_5", "mrr",
+#: 参与比较的五个指标（P@1 / R@5 / MRR / 正样本 precision@k / FPR）。
+#: precision@k 专治「hit@k 全绿、但每次多带一串无关结果」：2026-10-23 的
+#: ``confidence_skip_rerank`` 噪声注入正是被 hit@k 漏掉的。
+METRIC_KEYS = ("p_at_1", "recall_at_5", "mrr", "mean_precision_at_k",
                "negative_false_positive_rate")
 
 # -- 门槛扫描网格 -----------------------------------------------------------
@@ -207,7 +209,7 @@ def _evaluate_detail(kb, gold: list, top_k: int,
     mapping = title_map or {}
     positives = [g for g in gold if g.get("expect")]
     negatives = [g for g in gold if not g.get("expect")]
-    p1 = r5 = mrr = 0.0
+    p1 = r5 = mrr = precision_sum = 0.0
     misses = []
     degraded = []
     found: dict = {}
@@ -230,6 +232,11 @@ def _evaluate_detail(kb, gold: list, top_k: int,
             mrr += 1.0 / rank
         else:
             misses.append({"q": q, "expect": expect, "got": titles[:5]})
+        # Every returned title that is not an expected answer is noise.
+        # hit@k alone cannot see this: returning five notes with the right one
+        # anywhere in the list still scores 1.0 on recall.
+        relevant_count = sum(1 for t in titles if t in expected)
+        precision_sum += relevant_count / len(titles) if titles else 0.0
         found[q] = {"found": bool(rank), "rank": rank}
     n = max(1, len(positives))
     negative_fp = 0
@@ -253,6 +260,7 @@ def _evaluate_detail(kb, gold: list, top_k: int,
         "p_at_1": round(p1 / n, 4),
         "recall_at_5": round(r5 / n, 4),
         "mrr": round(mrr / n, 4),
+        "mean_precision_at_k": round(precision_sum / n, 4),
         "negative_false_positive_rate": (
             round(negative_fp / max(1, len(negatives)), 4)),
         "misses": misses,
@@ -269,7 +277,7 @@ def _evaluate_detail(kb, gold: list, top_k: int,
 
 
 def evaluate(kb, gold: list, top_k: int, title_map: dict | None = None) -> dict:
-    """跑一遍 gold，返回四个指标 + 失误明细。
+    """跑一遍 gold，返回五个指标 + 失误明细。
 
     Args:
         kb: 任何有 ``search(query, top_k=...) -> [hit, ...]`` 的对象。
@@ -278,7 +286,8 @@ def evaluate(kb, gold: list, top_k: int, title_map: dict | None = None) -> dict:
         title_map: 可选的实体 → 占位符映射（脱敏版 gold 对着真实库跑时用）。
 
     Returns:
-        ``{p_at_1, recall_at_5, mrr, negative_false_positive_rate, ...}``。
+        ``{p_at_1, recall_at_5, mrr, mean_precision_at_k,
+        negative_false_positive_rate, ...}``。
     """
     metrics, _ = _evaluate_detail(kb, gold, top_k, title_map)
     return metrics
@@ -794,8 +803,7 @@ def main() -> int:
         floor_kb.set_affinity(modes[0] == "on")
         runs = [evaluate(floor_kb, gold, args.top_k, title_map=title_map)
                 for _ in range(int(args.repeat))]
-        metrics = ("p_at_1", "recall_at_5", "mrr",
-                   "negative_false_positive_rate")
+        metrics = METRIC_KEYS
         result["repeat"] = len(runs)
         result["runs"] = [{k: r[k] for k in metrics} for r in runs]
         result["stability"] = {
@@ -894,18 +902,22 @@ def main() -> int:
         else:
             deltas = {}
             regressions = []
-            for key in ("p_at_1", "recall_at_5", "mrr"):
+            for key in METRIC_KEYS:
+                if key not in base:
+                    result["ok"] = False
+                    result["baseline_error"] = (
+                        f"baseline {args.baseline} is missing {key}; regenerate "
+                        "it with --save-baseline before using --baseline")
+                    break
                 delta = round(result[key] - float(base.get(key, 0.0)), 4)
                 deltas[key] = delta
-                if delta < -abs(args.max_drop):
+                # FPR is the one metric where higher is worse; all the others
+                # (including precision@k) must not drop.
+                worse = (delta > abs(args.max_drop)
+                         if key == "negative_false_positive_rate"
+                         else delta < -abs(args.max_drop))
+                if worse:
                     regressions.append({"metric": key, "delta": delta})
-            fp_delta = round(
-                result["negative_false_positive_rate"]
-                - float(base.get("negative_false_positive_rate", 0.0)), 4)
-            deltas["negative_false_positive_rate"] = fp_delta
-            if fp_delta > abs(args.max_drop):
-                regressions.append({"metric": "negative_false_positive_rate",
-                                    "delta": fp_delta})
             result["baseline_deltas"] = deltas
             result["regressions"] = regressions
             result["ok"] = bool(result["ok"]) and not regressions

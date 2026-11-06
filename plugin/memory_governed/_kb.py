@@ -2060,6 +2060,15 @@ class KnowledgeBase:
             min_score = float(raw_min_score if raw_min_score is not None else 0.98)
             min_margin = float(raw_min_margin if raw_min_margin is not None else 0.05)
             if top1 >= min_score and top1 - top2 >= min_margin:
+                # A large fusion gap ranks candidates; it does not prove the
+                # runner-up relevant. Keep only the pre-fusion winner when
+                # skipping the reranker, so confidence routing cannot bypass
+                # the rerank floor that normally removes competing noise.
+                winner = min(candidates,
+                             key=lambda rel: (-_route_pre_score(rel), rel))
+                candidates = {winner}
+                kw_norm = {k: v for k, v in kw_norm.items() if k == winner}
+                sem_norm = {k: v for k, v in sem_norm.items() if k == winner}
                 route_fast_skip = True
                 rerank_state = "routed_confidence"
                 if bool(getattr(routing_cfg, "trace", False)):

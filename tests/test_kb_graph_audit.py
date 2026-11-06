@@ -29,6 +29,7 @@ def test_graph_audit_separates_concepts_and_orphans(tmp_path, monkeypatch):
     (wiki / "notes" / "C.md").write_text(
         "---\ntitle: C\nstatus: curated\n---\nbody\n", encoding="utf-8")
     result = mod.audit(wiki)
+    assert result["scope"] == "live_notes_only"
     assert result["orphans"] == ["C"]
     assert result["concept_links"] == 1
     assert result["unknown_links"] == 0

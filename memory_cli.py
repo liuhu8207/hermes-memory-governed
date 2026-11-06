@@ -526,6 +526,18 @@ def open_l3_ro():
 
 
 def search_l3(query: str, top_k: int, errors: list = None) -> list:
+    if top_k <= 0:
+        return []
+    recall_cfg = load_config().get("recall") or {}
+    raw_cap = recall_cfg.get("l3_max_per_session", 0) or 0
+    try:
+        per_session_cap = max(0, int(raw_cap))
+    except (TypeError, ValueError) as exc:  # silent-ok: already-reported — logger.warning 已记录非法配置，降级为不启用会话上限
+        per_session_cap = 0
+        logger.warning(
+            "recall.l3_max_per_session invalid (%r), disabling per-session cap: %s",
+            raw_cap, _safe_exc(exc))
+    fetch_limit = max(top_k * 5, 10) if per_session_cap else top_k
     conn = open_l3_ro()
     if conn is None:
         if errors is not None:
@@ -549,43 +561,56 @@ def search_l3(query: str, top_k: int, errors: list = None) -> list:
             fts = " ".join('"%s"' % t for t in tokens)
             rows = conn.execute(
                 "select rowid from messages_fts where messages_fts match ? limit ?",
-                (fts, max(top_k * 2, 10)),
+                (fts, fetch_limit),
             ).fetchall()
             for (rid,) in rows:
                 if rid in seen:
                     continue
                 seen.add(rid)
                 row = conn.execute(
-                    "select role, content, timestamp from messages where id=?",
+                    "select role, content, timestamp, session_id from messages where id=?",
                     (rid,),
                 ).fetchone()
                 if row:
                     results.append({"layer": "l3", "role": row[0],
                                     "content": redact(row[1] or "")[:600],
-                                    "timestamp": row[2], "score": 1.0})
-                if len(results) >= top_k:
-                    return results
+                                    "timestamp": row[2], "score": 1.0,
+                                    "session_id": row[3]})
         except Exception:
             pass
         # 2) LIKE fallback/complement (reliable, esp. CJK)
-        if len(results) < top_k:
+        if len(results) < fetch_limit:
             where = " OR ".join("content LIKE ?" for t in tokens)
             like = [f"%{t}%" for t in tokens]
             rows = conn.execute(
-                f"select rowid, role, content, timestamp from messages where {where} "
+                f"select rowid, role, content, timestamp, session_id from messages where {where} "
                 "order by id desc limit ?",
-                [*like, max(top_k * 2, 10)],
+                [*like, fetch_limit],
             ).fetchall()
-            for rid, role, content, ts in rows:
+            for rid, role, content, ts, session_id in rows:
                 if rid in seen:
                     continue
                 seen.add(rid)
                 results.append({"layer": "l3", "role": role,
                                 "content": redact(content or "")[:600],
-                                "timestamp": ts, "score": 0.8})
-                if len(results) >= top_k:
+                                "timestamp": ts, "score": 0.8,
+                                "session_id": session_id})
+                if len(results) >= fetch_limit:
                     break
-        return results
+        if per_session_cap:
+            counts = {}
+            balanced = []
+            for result in results:
+                session_id = str(result.get("session_id") or "")
+                if session_id and counts.get(session_id, 0) >= per_session_cap:
+                    continue
+                balanced.append(result)
+                if session_id:
+                    counts[session_id] = counts.get(session_id, 0) + 1
+                if len(balanced) >= top_k:
+                    break
+            return balanced
+        return results[:top_k]
     finally:
         try:
             conn.close()

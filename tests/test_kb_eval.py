@@ -42,6 +42,7 @@ def test_positive_and_negative_metrics():
     out = mod.evaluate(kb, gold, 5)
     assert out["p_at_1"] == 0.3333
     assert out["recall_at_5"] == 0.6667
+    assert out["mean_precision_at_k"] == 0.5
     assert out["negative_false_positive_rate"] == 0.5
     assert len(out["misses"]) == 1
     assert len(out["negative_false_positives"]) == 1
@@ -79,3 +80,13 @@ def test_healthy_channels_keep_ok():
         "reranker_available": True})
     assert out["ok"] is True
     assert "error" not in out
+
+def test_precision_at_k_exposes_noise_hidden_by_hit_at_k():
+    mod = _load()
+    kb = _KB({"precise": ["A"], "noisy": ["A", "X", "Y", "Z", "W"]})
+    gold = [{"q": "precise", "expect": ["A"]},
+           {"q": "noisy", "expect": ["A"]}]
+    out = mod.evaluate(kb, gold, 5)
+    assert out["p_at_1"] == 1.0
+    assert out["recall_at_5"] == 1.0
+    assert out["mean_precision_at_k"] == 0.6
