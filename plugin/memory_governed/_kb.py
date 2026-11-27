@@ -2161,9 +2161,9 @@ class KnowledgeBase:
                         logger.debug(
                             "kb rerank: candidates=%d kept=%d dropped=%d floor=%.2f",
                             len(scored), kept, dropped, rerank_floor)
-                    elif scored is None:
-                        # 调用失败：保留 embedding 分，别把通道清空
-                        rerank_state = "rerank_unavailable"
+                elif scored is None:
+                    # 调用失败：保留 embedding 分，别把通道清空
+                    rerank_state = "rerank_unavailable"
                 else:
                     rerank_state = "rerank_no_scores"
 
