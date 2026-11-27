@@ -1,4 +1,4 @@
-<#
+﻿<#
     Hermes Memory Governed — One-command installer for Windows
 
     Usage:
@@ -160,6 +160,7 @@ if (-not (Test-Path $configPath)) {
     if ($EmbeddingBackend -eq "api") {
         @{
             scripts_dir = "$HermesHome\scripts"
+            source_repo = $ScriptDir
             wiki_dir = $WikiDir
             embedding = @{
                 provider = $EmbeddingProvider
@@ -171,6 +172,7 @@ if (-not (Test-Path $configPath)) {
     } elseif ($EmbeddingBackend -eq "local") {
         @{
             scripts_dir = "$HermesHome\scripts"
+            source_repo = $ScriptDir
             wiki_dir = $WikiDir
             vector = @{
                 backend = "auto"
@@ -181,6 +183,7 @@ if (-not (Test-Path $configPath)) {
     } else {
         @{
             scripts_dir = "$HermesHome\scripts"
+            source_repo = $ScriptDir
             wiki_dir = $WikiDir
         } | ConvertTo-Json | Out-File -FilePath $configPath -Encoding utf8
     }

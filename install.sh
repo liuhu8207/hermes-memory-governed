@@ -123,6 +123,12 @@ echo "  Plugin installed to: $PLUGIN_DST"
 # ── 3. Copy scripts ──────────────────────────────────────────────────────────
 echo "[3/6] Installing scripts..."
 cp -r "$SCRIPT_DIR/scripts/"*.py "$HERMES_HOME/scripts/"
+# Copy shell hooks (wb_*_hook.sh) alongside the Python scripts so that the
+# deployed layout is complete and hermes_env.resolve_repo can find them.
+if ls "$SCRIPT_DIR/scripts/"*.sh 1>/dev/null 2>&1; then
+    cp "$SCRIPT_DIR/scripts/"*.sh "$HERMES_HOME/scripts/"
+    chmod +x "$HERMES_HOME/scripts/"*.sh
+fi
 echo "  Scripts installed to: $HERMES_HOME/scripts"
 
 # ── 4. Create default L1 files ───────────────────────────────────────────────
@@ -171,6 +177,7 @@ if [ ! -f "$CONFIG_PATH" ]; then
         cat > "$CONFIG_PATH" << EOF
 {
   "scripts_dir": "$HERMES_HOME/scripts",
+  "source_repo": "$SCRIPT_DIR",
   "wiki_dir": "$WIKI_DIR",
   "embedding": {
     "provider": "$EMBEDDING_PROVIDER",
@@ -184,6 +191,7 @@ EOF
         cat > "$CONFIG_PATH" << EOF
 {
   "scripts_dir": "$HERMES_HOME/scripts",
+  "source_repo": "$SCRIPT_DIR",
   "wiki_dir": "$WIKI_DIR",
   "vector": {
     "backend": "auto",
@@ -196,6 +204,7 @@ EOF
         cat > "$CONFIG_PATH" << EOF
 {
   "scripts_dir": "$HERMES_HOME/scripts",
+  "source_repo": "$SCRIPT_DIR",
   "wiki_dir": "$WIKI_DIR"
 }
 EOF

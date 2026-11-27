@@ -27,5 +27,16 @@ dev = [
 [project.entry-points."hermes.memory_provider"]
 governed = "plugin.memory_governed:register"
 
+[tool.setuptools]
+# memory_cli.py is a top-level module required by hgm_mcp.py, l2_capacity.py,
+# memory_consolidate.py, and other scripts. Without this entry a plain
+# `pip install hermes-memory-governed` installs the plugin entry-point but
+# leaves memory_cli absent from site-packages, breaking every CLI and MCP
+# consumer that does `import memory_cli`.
+py-modules = ["memory_cli"]
+
 [tool.setuptools.packages.find]
+# scripts/ is now a Python package (has __init__.py) so it is collected here
+# when installed in editable mode.  plugin* covers plugin.memory_governed and
+# all its sub-packages.
 include = ["plugin*", "scripts*"]
