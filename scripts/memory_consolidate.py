@@ -46,6 +46,12 @@ def main() -> int:
         memory_cli.load_config(), apply=bool(args.apply and not args.dry_run)
     )
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    # An empty / brand-new HERMES_HOME has no memories table yet.
+    # cmd_consolidate returns ok=False with reason "l2_open_failed" in that
+    # case, but there is nothing to merge — treat it as a clean no-op (rc=0)
+    # so that --dry-run on a fresh install does not look like a failure.
+    if not out.get("ok") and out.get("reason") == "l2_open_failed":
+        return 0
     return 0 if out.get("ok") else 1
 
 

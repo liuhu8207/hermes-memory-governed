@@ -75,6 +75,21 @@ def main() -> int:
     import lancedb
 
     db = lancedb.connect(str(cfg.l2_db_path))
+    # Determine table names in a version-agnostic way (same helper pattern as
+    # memory_cli.open_l2_table / _l2_table_names).
+    lister = getattr(db, "list_tables", None)
+    _listing = lister() if callable(lister) else db.table_names()
+    if not isinstance(_listing, (list, tuple)):
+        _listing = getattr(_listing, "tables", []) or [_listing]
+    _table_names = [t.name if hasattr(t, "name") else str(t) for t in _listing]
+
+    if "memories" not in _table_names:
+        # Brand-new / empty HERMES_HOME: no table yet, nothing to sweep.
+        out = {"ok": True, "rows": 0, "candidates": [], "summary": {},
+               "applied": [], "note": "memories table not yet created — skipped"}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
     table = db.open_table("memories")
     rows = table.to_arrow().to_pylist()
 
