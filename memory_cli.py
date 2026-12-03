@@ -88,7 +88,8 @@ def _safe_exc(exc: BaseException) -> str:
         return type(exc).__name__
 
 DEFAULT_HERMES_HOME = r"D:/repos\hermes-home"
-VAULT_SUBDIRS = ["inbox", "notes", "projects", "areas", "resources", "archive"]
+VAULT_SUBDIRS = ["inbox", "notes", "projects", "areas", "resources", "archive",
+                 "knowledge"]
 
 #: Root-level vault files that are navigation scaffolds, not notes. Only
 #: consulted when scanning the whole vault (see :func:`iter_notes`).
@@ -3043,7 +3044,7 @@ KB_CATEGORIES = [
     "reference", "project", "synthesis", "meta",
 ]
 
-_CATEGORY_HINTS: List[Tuple[str, List[str]]] = [
+_CATEGORY_HINTS: list[tuple[str, list[str]]] = [
     # ASCII 关键词走词边界匹配、CJK 走子串匹配 —— 理由与插件侧 _vault.py
     # 的同名表逐条对应（两侧由测试钉住一致）。
     ("synthesis", ["综合归纳"]),
@@ -3671,7 +3672,6 @@ def cmd_kb_moc(config: dict) -> dict:
         except OSError:
             continue
         title = meta.get("title") or path.stem
-        rel = str(path.relative_to(vault)).replace("\\", "/")
         if is_archived(meta):
             continue
         cat = normalize_category(meta.get("category")) or infer_category(

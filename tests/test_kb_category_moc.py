@@ -57,6 +57,7 @@ class TestControlledVocabulary:
         """两个入口必须给出同一套词表，否则同一篇笔记有两个真相。"""
         assert memory_cli.KB_CATEGORIES == _vault.KB_CATEGORIES
         assert memory_cli._CATEGORY_HINTS == _vault._CATEGORY_HINTS
+        assert memory_cli.VAULT_SUBDIRS == _vault.VAULT_SUBDIRS
 
 
 # ---------------------------------------------------------------------------

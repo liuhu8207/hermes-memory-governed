@@ -199,18 +199,24 @@ async def main(dry_run: bool = False, max_topics: int = MAX_TOPICS_PER_RUN) -> i
         return 0
 
     completed: list[str] = []
+
+    @async_retry(max_attempts=2, delay=3.0)
+    async def _generate(
+        nblm_client: Any,
+        item_kind: str,
+        item_topic: str,
+        item_pages: list[dict[str, Any]],
+    ) -> dict[str, str] | None:
+        return await generate_notebooklm_report(nblm_client, item_kind, item_topic, item_pages)
+
     client_context = await open_notebooklm_client()
     async with client_context as client:
         for kind, topic, matched_pages in pending[:max_topics]:
             key = f"{kind}:{topic}"
             logger.info("processing=%s pages=%d", key, len(matched_pages))
 
-            @async_retry(max_attempts=2, delay=3.0)
-            async def _generate() -> dict[str, str] | None:
-                return await generate_notebooklm_report(client, kind, topic, matched_pages)
-
             try:
-                result = await _generate()
+                result = await _generate(client, kind, topic, matched_pages)
             except Exception as exc:
                 logger.error("notebooklm_failed=%s error=%s", key, exc)
                 continue

@@ -40,3 +40,15 @@ py-modules = ["memory_cli"]
 # when installed in editable mode.  plugin* covers plugin.memory_governed and
 # all its sub-packages.
 include = ["plugin*", "scripts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+exclude = ["tmp", ".venv", "kb_index", "memories.lance", "memory", "reports"]
+
+[tool.ruff.lint]
+# High-signal bug-catching rules that must stay at 0 violations across the repo:
+# E9 (syntax/IO), F821 (undefined name), F811 (redefined/shadowed name), B023 (loop closure).
+select = ["E9", "F821", "F811", "B023"]
