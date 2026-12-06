@@ -41,6 +41,7 @@ import asyncio
 import builtins
 import json
 import os
+import pathlib
 import queue
 import re
 import sqlite3
@@ -714,8 +715,9 @@ def test_l2_search_failure_with_broken_str_still_returns_empty(tmp_path, monkeyp
 def _patch_os_stat(monkeypatch, needle: str, exc: BaseException) -> None:
     """让结尾为 ``needle`` 的路径在 ``stat`` 时抛 ``exc``（其余放行）。
 
-    打 ``os.stat`` 而非 ``Path.stat``：pathlib 的 ``exists()``/``stat()`` 最终都走
-    ``os.stat``，对 3.13 的 C 加速实现同样有效（已实测拦截成功）。
+    打 ``os.stat``，并在存在 ``pathlib._NormalAccessor`` 时同步打其 ``stat``：
+    Python 3.10 在导入 ``pathlib`` 时就把 ``os.stat`` 绑定成类属性，仅打
+    ``os.stat`` 拦不住 ``Path.exists()``/``Path.stat()``；3.13 动态查 ``os.stat``。
     """
     real_stat = os.stat
 
@@ -725,6 +727,9 @@ def _patch_os_stat(monkeypatch, needle: str, exc: BaseException) -> None:
         return real_stat(path, *a, **k)
 
     monkeypatch.setattr(os, "stat", fake_stat)
+    accessor = getattr(pathlib, "_NormalAccessor", None)
+    if accessor is not None and hasattr(accessor, "stat"):
+        monkeypatch.setattr(accessor, "stat", staticmethod(fake_stat))
 
 
 def test_l1_mtime_stat_oserror_is_reported(tmp_path, monkeypatch):

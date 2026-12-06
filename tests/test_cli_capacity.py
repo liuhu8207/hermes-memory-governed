@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-import pyarrow as pa
+import pytest
+
+pa = pytest.importorskip("pyarrow")
 
 import memory_cli
 from plugin.memory_governed import _lifecycle as life

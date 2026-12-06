@@ -395,6 +395,7 @@ def test_long_chat_audio_splits_joins_and_reports_partial(tmp_path, monkeypatch)
     audio = tmp_path / "long.wav"
     audio.write_bytes(b"x")
     monkeypatch.setattr(_ingest, "probe_audio_duration", lambda p: 150.0)
+    monkeypatch.setattr(_ingest, "_ffmpeg_tool", lambda name: "ffmpeg")
     chunks = [tmp_path / f"chunk_{i:04d}.mp3" for i in range(3)]
     for c in chunks:
         c.write_bytes(b"c")
@@ -428,6 +429,7 @@ def test_long_chat_audio_all_chunks_succeed(tmp_path, monkeypatch):
     audio = tmp_path / "long.wav"
     audio.write_bytes(b"x")
     monkeypatch.setattr(_ingest, "probe_audio_duration", lambda p: 150.0)
+    monkeypatch.setattr(_ingest, "_ffmpeg_tool", lambda name: "ffmpeg")
     chunks = [tmp_path / f"chunk_{i:04d}.mp3" for i in range(3)]
     monkeypatch.setattr(_ingest, "split_audio", lambda *a, **k: list(chunks))
     monkeypatch.setattr(_ingest, "_transcribe_chat_audio",

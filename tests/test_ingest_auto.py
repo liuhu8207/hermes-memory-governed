@@ -119,6 +119,7 @@ def _long_setup(tmp_path, monkeypatch, duration, chunk_minutes, n_chunks=None):
     cfg.asr.chunk_minutes = chunk_minutes
     cfg.asr.timeout_seconds = 12.0
     monkeypatch.setattr(_ingest, "probe_audio_duration", lambda p: duration)
+    monkeypatch.setattr(_ingest, "_ffmpeg_tool", lambda name: "ffmpeg")
     chunk_paths = [tmp_path / f"chunk_{i:04d}.mp3"
                    for i in range(n_chunks if n_chunks else 3)]
     monkeypatch.setattr(_ingest, "split_audio", lambda *a, **k: list(chunk_paths))
@@ -217,6 +218,7 @@ def test_temp_directory_is_removed_after_the_call(tmp_path, monkeypatch):
     cfg = GovernedMemoryConfig()
     cfg.asr.chunk_minutes = 1.0
     monkeypatch.setattr(_ingest, "probe_audio_duration", lambda p: 150.0)
+    monkeypatch.setattr(_ingest, "_ffmpeg_tool", lambda name: "ffmpeg")
     monkeypatch.setattr(_ingest, "split_audio",
                         lambda *a, **k: [tmp_path / "chunk_0000.mp3"])
     monkeypatch.setattr(_ingest, "transcribe_audio",
