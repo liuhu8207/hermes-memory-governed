@@ -850,6 +850,8 @@ class TestEmbeddingService:
             raise RuntimeError("network down")
 
         monkeypatch.setattr("httpx.post", failing_post)
+        monkeypatch.setattr("plugin.memory_governed._embedding.load_embedder",
+                            lambda backend, model: _FakeEmbedder(dim=8))
         service = EmbeddingService.get(config)
 
         # API 失败后应该降级到本地后端，而不是标记为不可用
