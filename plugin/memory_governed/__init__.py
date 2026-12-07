@@ -15,6 +15,7 @@ Write path: sync_turn() → L3 sync + L2/extraction async queue
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -517,6 +518,10 @@ class GovernedMemoryProvider:
             return f"[User Rules]\n{l1}"
         return ""
 
+    async def aprefetch(self, query: str, *, session_id: str = "") -> str:
+        """Return the same cache hit or L1 fallback as prefetch."""
+        return await asyncio.to_thread(self.prefetch, query, session_id=session_id)
+
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """Background parallel recall for the NEXT turn.
 
@@ -598,6 +603,19 @@ class GovernedMemoryProvider:
         if count == 0 and (hits + misses) == 0:
             return None
         return _RecallStatus(count=count, provider=self.name, hits=hits, misses=misses)
+
+    async def async_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        await asyncio.to_thread(
+            self.sync_turn, user_content, assistant_content,
+            session_id=session_id, messages=messages,
+        )
 
     def sync_turn(
         self,
@@ -857,6 +875,35 @@ class GovernedMemoryProvider:
                 KB_REVIEW_SCHEMA, KB_GOV_SCHEMA,
                 KB_FETCH_SCHEMA, KB_READ_FILE_SCHEMA, KB_TRANSCRIBE_SCHEMA]
 
+    async def ahandle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+        if tool_name == "governed_search":
+            query = args.get("query", "")
+            if not query:
+                return json.dumps({"error": "Missing query parameter"})
+            top_k = min(int(args.get("top_k", 10)), 50)
+            results = await self._recall.arecall(query) if self._recall else []
+            # The search tool exposes the same layers as parallel_recall.
+            return self._search_json([r for r in results if r.layer != "l1"], top_k)
+
+        if tool_name in ("governed_kb_fetch", "governed_kb_transcribe"):
+            fetch = tool_name == "governed_kb_fetch"
+            parameter = "url" if fetch else "path"
+            value = args.get(parameter, "")
+            if not value:
+                return json.dumps({"error": f"Missing {parameter} parameter"}, ensure_ascii=False)
+            try:
+                if fetch:
+                    result = await _ingest.afetch_url_text(value)
+                else:
+                    result = await _ingest.atranscribe_audio_auto(value, self._config)
+            except Exception as e:
+                operation = "fetch" if fetch else "transcribe"
+                log_degraded("provider", f"{operation}_failed", exc=e)
+                return json.dumps({"error": f"{operation} failed: {_safe_str(e)}"}, ensure_ascii=False)
+            return json.dumps(result, ensure_ascii=False)
+
+        return await asyncio.to_thread(self.handle_tool_call, tool_name, args, **kwargs)
+
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         """Handle tool calls for governed_search/audit/health/kb_*."""
         if tool_name == "governed_search":
@@ -903,6 +950,10 @@ class GovernedMemoryProvider:
 
         top_k = min(int(args.get("top_k", 10)), 50)
         results = self._recall.parallel_recall(query) if self._recall else []
+        return self._search_json(results, top_k)
+
+    @staticmethod
+    def _search_json(results, top_k) -> str:
         items = [
             {"layer": r.layer, "content": r.content, "score": round(r.score, 3)}
             for r in results[:top_k]

@@ -36,13 +36,18 @@ Contract
 """
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
+import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -79,6 +84,7 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "hgm-governed-memory"
 
 MAX_LOG_LINES = 500
+_LOG_LOCK = threading.Lock()
 
 #: ``tools/list`` is logged once per process; see the branch in :func:`handle`.
 _LOGGED_TOOLS_LIST = False
@@ -99,14 +105,15 @@ def log(event: str, detail: str = "") -> None:
 
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            lines = []
-        lines.append(f"{datetime.now().isoformat(timespec='seconds')}\t{event}\t{detail}")
-        if len(lines) > MAX_LOG_LINES:
-            lines = lines[-MAX_LOG_LINES:]
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with _LOG_LOCK:
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            lines.append(f"{datetime.now().isoformat(timespec='seconds')}\t{event}\t{detail}")
+            if len(lines) > MAX_LOG_LINES:
+                lines = lines[-MAX_LOG_LINES:]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001 — diagnostics are not worth a broken call
         pass
 
@@ -693,16 +700,81 @@ def ensure_usable_interpreter() -> None:
                      f"store calls will fail visibly\n")
 
 
-def main() -> int:
-    ensure_usable_interpreter()
-    log("start", f"agent={_agent()} repo={REPO}")
-    # stderr is free for diagnostics here — it is stdout that must stay pure.
-    # A host that captures stderr gets the startup record; the file log keeps it
-    # across restarts.
-    sys.stderr.write(f"[hgm-mcp] started agent={_agent()} protocol={PROTOCOL_VERSION}\n")
-    sys.stderr.flush()
+async def handle_async(msg: Any) -> Optional[Dict[str, Any]]:
+    # The provider dispatches governed_* tools. The hgm_* tools have their own
+    # output formats, CLI options and write-side archiving in HANDLERS.
+    if isinstance(msg, dict) and msg.get("method") == "tools/call":
+        return await asyncio.to_thread(handle, msg)
+    return handle(msg)
+
+
+def _stdio_reader(stream):
+    if (os.name != "nt" or not isinstance(stream, io.TextIOWrapper)
+            or not stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)):
+        return stream
+
+    # On Windows a pending synchronous pipe read can stall native library
+    # initialization (including NumPy) until the host sends another frame.
+    # Read only available bytes. TextIOWrapper handles partial UTF-8 and lines.
+    import _winapi
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(stream.fileno())
+
+    class PipeReader(io.RawIOBase):
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            while True:
+                try:
+                    available, _ = _winapi.PeekNamedPipe(handle, 0)
+                except BrokenPipeError:  # silent-ok: value-fallback — 管道对端已关闭，按标准 EOF 返回 0
+                    return 0
+                if available:
+                    data = os.read(stream.fileno(), min(len(buffer), available))
+                    buffer[:len(data)] = data
+                    return len(data)
+                time.sleep(0.01)
+
+    return io.TextIOWrapper(io.BufferedReader(PipeReader()), encoding=stream.encoding,
+                            errors=stream.errors)
+
+
+async def serve_async(stdin=None, stdout=None, max_concurrency: int = 8) -> int:
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be positive")
+    stdin = _stdio_reader(sys.stdin) if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    slots = asyncio.Semaphore(max_concurrency)
+    output_lock = asyncio.Lock()
+    pending = set()
+
+    def write(response):
+        stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+        stdout.flush()
+
+    async def dispatch(line):
+        try:
+            msg = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            response = _error(None, -32700, "parse error")
+            log("parse_error", f"len={len(line)}")
+        else:
+            try:
+                response = await handle_async(msg)
+            except Exception as exc:  # noqa: BLE001 — report and isolate this request
+                response = _error(msg.get("id") if isinstance(msg, dict) else None,
+                                  -32603, f"internal error: {type(exc).__name__}: {exc}")
+                log("internal_error", traceback.format_exc()[-300:])
+                sys.stderr.write(f"[hgm-mcp] internal error: {type(exc).__name__}: {exc}\n")
+                sys.stderr.flush()
+        if response is not None:
+            async with output_lock:
+                await asyncio.to_thread(write, response)
+
     first_frame = True
-    for line in sys.stdin:
+    while line := await asyncio.to_thread(stdin.readline):
         line = line.strip()
         if not line:
             continue
@@ -718,26 +790,25 @@ def main() -> int:
             log("first_frame", f"len={len(line)} json={line.startswith('{')} "
                                f"content_length_header="
                                f"{line.lower().startswith('content-length')}")
-        try:
-            msg = json.loads(line)
-        except (ValueError, TypeError):
-            # Unparseable frame: answer with an error rather than dying, so one
-            # bad byte cannot take the surface down for the rest of the session.
-            print(json.dumps(_error(None, -32700, "parse error")), flush=True)
-            log("parse_error", f"len={len(line)}")
-            continue
-        try:
-            response = handle(msg)
-        except Exception as exc:  # noqa: BLE001 — the loop must survive anything
-            response = _error(msg.get("id") if isinstance(msg, dict) else None,
-                              -32603, f"internal error: {type(exc).__name__}: {exc}")
-            log("internal_error", traceback.format_exc()[-300:])
-            sys.stderr.write(f"[hgm-mcp] internal error: {type(exc).__name__}: {exc}\n")
-            sys.stderr.flush()
-        if response is not None:
-            print(json.dumps(response, ensure_ascii=False), flush=True)
+        # Acquire before spawning to bound both task count and buffered input.
+        await slots.acquire()
+        for finished in [task for task in pending if task.done()]:
+            pending.remove(finished)
+            finished.result()
+        task = asyncio.create_task(dispatch(line))
+        task.add_done_callback(lambda _: slots.release())
+        pending.add(task)
+    await asyncio.gather(*pending)
     log("stop", "")
     return 0
+
+
+def main() -> int:
+    ensure_usable_interpreter()
+    log("start", f"agent={_agent()} repo={REPO}")
+    sys.stderr.write(f"[hgm-mcp] started agent={_agent()} protocol={PROTOCOL_VERSION}\n")
+    sys.stderr.flush()
+    return asyncio.run(serve_async())
 
 
 if __name__ == "__main__":

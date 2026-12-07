@@ -124,21 +124,9 @@ class Reranker:
             那个列表对象**。要断言"同一对象"，请在接入层
             ``_recall._rerank_l2`` 上断言（只有那里会原样透传 ``results``）。
         """
-        materialized = list(items)
-        # 未配置 / 开关关 / 输入不足：直通，且**不记 degraded**（这不是故障，
-        # 是"没什么可做"）。读取路径不能因重排未配置而多一声告警。
-        if not self._enabled or not self._available:
+        materialized, documents = self._prepare(query, items, top_n)
+        if not documents:
             return materialized
-        if len(materialized) < 2 or not str(query or "").strip():
-            return materialized
-
-        limit = self._resolve_limit(top_n, len(materialized))
-        head = materialized[:limit]
-        tail = materialized[limit:]
-        # 下标对齐契约：documents 与 head 一一对应，API 返回的 index 直接
-        # 映射回 head 的下标 —— 不过滤空文档（过滤会造成下标漂移）。
-        documents = [self._content_of(item) for item in head]
-
         try:
             payload = self._post(query, documents)
         except Exception as e:  # noqa: BLE001 — 读路径绝不因重排失败而变空
@@ -146,6 +134,47 @@ class Reranker:
             logger.debug("rerank API call failed: %s", e)
             return materialized
 
+        return self._ranked(payload, materialized, len(documents))
+
+    async def arerank(self, query: str, items: Sequence[Any],
+                      top_n: Optional[int] = None) -> List[Any]:
+        materialized, documents = self._prepare(query, items, top_n)
+        if not documents:
+            return materialized
+        try:
+            import httpx
+
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{self._base_url}/rerank", **self._request(query, documents))
+                response.raise_for_status()
+                payload = response.json()
+        except Exception as e:  # noqa: BLE001 — 读路径绝不因重排失败而变空
+            log_degraded("rerank", "call_failed", exc=e)
+            logger.debug("rerank API call failed: %s", e)
+            return materialized
+
+        return self._ranked(payload, materialized, len(documents))
+
+    def _prepare(self, query: str, items: Sequence[Any],
+                 top_n: Optional[int]) -> tuple[List[Any], List[str]]:
+        materialized = list(items)
+        # 未配置 / 开关关 / 输入不足：直通，且**不记 degraded**（这不是故障，
+        # 是"没什么可做"）。读取路径不能因重排未配置而多一声告警。
+        if not self._enabled or not self._available:
+            return materialized, []
+        if len(materialized) < 2 or not str(query or "").strip():
+            return materialized, []
+
+        limit = self._resolve_limit(top_n, len(materialized))
+        # 下标对齐契约：documents 与 head 一一对应，API 返回的 index 直接
+        # 映射回 head 的下标 —— 不过滤空文档（过滤会造成下标漂移）。
+        documents = [self._content_of(item) for item in materialized[:limit]]
+        return materialized, documents
+
+    def _ranked(self, payload: Any, materialized: List[Any], limit: int) -> List[Any]:
+        head = materialized[:limit]
+        tail = materialized[limit:]
         ranked = self._order_by_scores(payload, head)
         if ranked is None:
             log_degraded(
@@ -166,19 +195,16 @@ class Reranker:
         """
         import httpx
 
-        payload: dict = {
-            "model": self._model,
-            "query": query,
-            "documents": documents,
-        }
-        response = httpx.post(
-            f"{self._base_url}/rerank",
-            json=payload,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            timeout=self.API_TIMEOUT_SECONDS,
-        )
+        response = httpx.post(f"{self._base_url}/rerank", **self._request(query, documents))
         response.raise_for_status()
         return response.json()
+
+    def _request(self, query: str, documents: List[str]) -> dict:
+        return {
+            "json": {"model": self._model, "query": query, "documents": documents},
+            "headers": {"Authorization": f"Bearer {self._api_key}"},
+            "timeout": self.API_TIMEOUT_SECONDS,
+        }
 
     def _order_by_scores(self, payload: Any,
                          head: List[Any]) -> Optional[List[Any]]:

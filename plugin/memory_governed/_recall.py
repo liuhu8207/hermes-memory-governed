@@ -6,6 +6,7 @@ prefetch() returns cached results in <1ms.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -613,20 +614,8 @@ class RecallEngine:
         - 有过滤时打一条 ``logger.info``。
         """
         try:
-            # 双重检查锁懒初始化：冷启动并发时只加载一次嵌入模型。
-            # _l2_init_attempted 保证失败后不再重试（否则每次查询都要 import
-            # lancedb + 尝试加载模型，是默认部署形态下的固定开销）。
-            if not self._l2_init_attempted:
-                with self._l2_lock:
-                    if not self._l2_init_attempted:
-                        self._init_l2()
-            if self._l2_store is None:
+            if not self._prepare_l2(project):
                 return []
-
-            self.last_l2_scope = project
-            if project is not None:
-                logger.info("L2 recall narrowed to project scope %r "
-                            "(globals always included)", project)
 
             # 双路融合（recall.l2_fusion 开启且嵌入可用）：向量与词法都跑。
             # 关闭时保持历史链路：向量优先，不可用才退词法（二选一）。
@@ -645,6 +634,44 @@ class RecallEngine:
             log_degraded("l2", "search_failed", exc=e)
             return []
 
+    def _prepare_l2(self, project: Optional[str]) -> bool:
+        with self._l2_lock:
+            if not self._l2_init_attempted:
+                self._init_l2()
+        if self._l2_store is None:
+            return False
+        self.last_l2_scope = project
+        if project is not None:
+            logger.info("L2 recall narrowed to project scope %r "
+                        "(globals always included)", project)
+        return True
+
+    async def _asearch_l2(self, query: str, project: Optional[str]) -> List[RecallResult]:
+        if not await asyncio.to_thread(self._prepare_l2, project):
+            return []
+        if self._embed_fn is None:
+            return await asyncio.to_thread(self._search_l2_text, query, project)
+
+        async def vector_search():
+            if self._embed_service is None:
+                return await asyncio.to_thread(self._search_l2_vector, query, project)
+            try:
+                vector = await self._embed_service.aembed(query)
+                if vector is None:
+                    log_degraded("l2", "vector_search_failed", detail="no query embedding")
+                    return []
+                return await asyncio.to_thread(self._query_l2_vector, vector, project)
+            except Exception as e:
+                log_degraded("l2", "vector_search_failed", exc=e)
+                return []
+
+        if not getattr(self._config.recall, "l2_fusion", False):
+            return await vector_search()
+        vec, lex = await asyncio.gather(
+            vector_search(), asyncio.to_thread(self._search_l2_text, query, project)
+        )
+        return self._merge_l2_channels(vec, lex)
+
     def _search_l2_fused(self, query: str,
                          project: Optional[str] = None) -> List[RecallResult]:
         """双路 RRF 融合检索（``recall.l2_fusion`` 开启时的 L2 主链路）。
@@ -658,14 +685,18 @@ class RecallEngine:
         try:
             vec = self._search_l2_vector(query, project)
             lex = self._search_l2_text(query, project)
-            if not vec:
-                return lex
-            if not lex:
-                return vec
-            return _fuse_l2_channels(vec, lex)
+            return self._merge_l2_channels(vec, lex)
         except Exception as e:
             log_degraded("l2", "fused_search_failed", exc=e)
             return []
+
+    @staticmethod
+    def _merge_l2_channels(vec, lex):
+        if not vec:
+            return lex
+        if not lex:
+            return vec
+        return _fuse_l2_channels(vec, lex)
 
     def _search_l2_vector(self, query: str,
                           project: Optional[str] = None) -> List[RecallResult]:
@@ -679,55 +710,58 @@ class RecallEngine:
         """
         try:
             query_vec = self._embed_fn(query)
-            search = (self._l2_store.search(query_vec, vector_column_name="vector")
-                      .metric("cosine"))
-            limit = int(self._config.recall.l2_max_results)
-            prefilt = None
-            if project is not None:
-                try:
-                    search = search.where(l2_project_where(project), prefilter=True)
-                    prefilt = "where"
-                except Exception as e:  # noqa: BLE001 — 旧版 LanceDB 没有 prefilter
-                    prefilt = "post"
-                    limit = limit * _L2_SCOPE_OVERFETCH
-                    log_degraded(
-                        "l2",
-                        "project_prefilter_unsupported",
-                        detail=f"falling back to over-fetch "
-                               f"x{_L2_SCOPE_OVERFETCH} then filtering in Python",
-                        exc=e,
-                    )
-            # metric 必须显式指定 cosine：LanceDB 默认是 L2 欧氏距离，其量纲与
-            # distance_to_score() 的 [0, 2] 假设不符（旧 P0 的根因之一）。
-            results = search.limit(limit).to_list()
-
-            out: List[RecallResult] = []
-            for r in results:
-                if project is not None and prefilt == "post" \
-                        and not l2_project_allows(project, r.get("project")):
-                    continue
-                meta = {"category": r.get("category", ""),
-                        "source_rowid": r.get("source_rowid")}
-                pj = _project_of(r)
-                if pj:
-                    meta["project"] = pj
-                if project is not None:
-                    meta["project_scope"] = project
-                out.append(RecallResult(
-                    layer="l2",
-                    content=r.get("content", ""),
-                    # 余弦距离 → 相关性分数的唯一换算入口（见 distance_to_score
-                    # 的 P0 说明）。_distance 缺失时按正交兜底（score = 0.5）。
-                    score=row_to_score(r),
-                    source="lance",
-                    metadata=meta,
-                ))
-                if len(out) >= int(self._config.recall.l2_max_results):
-                    break
-            return out
+            return self._query_l2_vector(query_vec, project)
         except Exception as e:
             log_degraded("l2", "vector_search_failed", exc=e)
             return []
+
+    def _query_l2_vector(self, query_vec, project) -> List[RecallResult]:
+        search = (self._l2_store.search(query_vec, vector_column_name="vector")
+                  .metric("cosine"))
+        limit = int(self._config.recall.l2_max_results)
+        prefilt = None
+        if project is not None:
+            try:
+                search = search.where(l2_project_where(project), prefilter=True)
+                prefilt = "where"
+            except Exception as e:  # noqa: BLE001 — 旧版 LanceDB 没有 prefilter
+                prefilt = "post"
+                limit = limit * _L2_SCOPE_OVERFETCH
+                log_degraded(
+                    "l2",
+                    "project_prefilter_unsupported",
+                    detail=f"falling back to over-fetch "
+                           f"x{_L2_SCOPE_OVERFETCH} then filtering in Python",
+                    exc=e,
+                )
+        # metric 必须显式指定 cosine：LanceDB 默认是 L2 欧氏距离，其量纲与
+        # distance_to_score() 的 [0, 2] 假设不符（旧 P0 的根因之一）。
+        results = search.limit(limit).to_list()
+
+        out: List[RecallResult] = []
+        for r in results:
+            if project is not None and prefilt == "post" \
+                    and not l2_project_allows(project, r.get("project")):
+                continue
+            meta = {"category": r.get("category", ""),
+                    "source_rowid": r.get("source_rowid")}
+            pj = _project_of(r)
+            if pj:
+                meta["project"] = pj
+            if project is not None:
+                meta["project_scope"] = project
+            out.append(RecallResult(
+                layer="l2",
+                content=r.get("content", ""),
+                # 余弦距离 → 相关性分数的唯一换算入口（见 distance_to_score
+                # 的 P0 说明）。_distance 缺失时按正交兜底（score = 0.5）。
+                score=row_to_score(r),
+                source="lance",
+                metadata=meta,
+            ))
+            if len(out) >= int(self._config.recall.l2_max_results):
+                break
+        return out
 
     def _search_l2_text(self, query: str,
                         project: Optional[str] = None) -> List[RecallResult]:
@@ -1178,16 +1212,9 @@ class RecallEngine:
            吸收成直通（记 ``rerank::rerank_raised``）。返回值为 ``None`` 或
            数量不符（契约违规）同样直通。**绝不因重排失败而丢条目或让读路径抛。**
         """
-        rer_cfg = getattr(self._config, "reranking", None)
-        if rer_cfg is None or not bool(getattr(rer_cfg, "enabled", False)):
-            return results  # 默认关：直通（无 degraded 计数）
-        reranker = self._get_reranker()
-        if not reranker.available:
-            return results  # 未配置 / 密钥缺失：直通（无 degraded 计数）
-
-        l2_items = [r for r in results if r.layer == "l2"]
-        if len(l2_items) < 2:
-            return results  # 只有一个候选时重排没有意义
+        reranker, l2_items = self._rerank_candidates(results)
+        if not l2_items:
+            return results
 
         try:
             reranked = reranker.rerank(query, l2_items)
@@ -1203,6 +1230,23 @@ class RecallEngine:
             log_degraded("rerank", "rerank_raised", exc=e)
             return results
 
+        return self._apply_rerank(results, l2_items, reranked)
+
+    def _rerank_candidates(self, results):
+        rer_cfg = getattr(self._config, "reranking", None)
+        if rer_cfg is None or not bool(getattr(rer_cfg, "enabled", False)):
+            return None, []  # 默认关：直通（无 degraded 计数）
+        reranker = self._get_reranker()
+        if not reranker.available:
+            return None, []  # 未配置 / 密钥缺失：直通（无 degraded 计数）
+
+        l2_items = [r for r in results if r.layer == "l2"]
+        if len(l2_items) < 2:
+            return None, []  # 只有一个候选时重排没有意义
+
+        return reranker, l2_items
+
+    def _apply_rerank(self, results, l2_items, reranked):
         if reranked is None or len(reranked) != len(l2_items):
             # Reranker 的契约是"同批元素换序"；None / 数量不符 = 契约违规。
             # `reranked is None` 必须短路在前：否则 len(None) 自己会抛，且
@@ -1255,6 +1299,44 @@ class RecallEngine:
         rebuilt = [next(reranked_iter) if r.layer == "l2" else r for r in results]
         rebuilt.sort(key=lambda r: r.score, reverse=True)
         return rebuilt
+
+    async def arecall(self, query: str) -> List[RecallResult]:
+        """Recall all layers concurrently, including handwritten L1 rules."""
+        timeout = self._config.recall.parallel_timeout_seconds
+
+        async def collect(layer, operation):
+            try:
+                value = await asyncio.wait_for(operation, timeout)
+            except asyncio.TimeoutError as e:
+                log_degraded("recall", "timeout", detail=layer, exc=e)
+                return []
+            except Exception as e:
+                log_degraded("recall", "layer_failed", detail=layer, exc=e)
+                return []
+            if layer == "l1":
+                return [RecallResult("l1", value, 1.0, "handwritten")] if value else []
+            if isinstance(value, RecallResult):
+                return [value]
+            return value or []
+
+        layers = await asyncio.gather(
+            collect("l1", asyncio.to_thread(self.get_l1)),
+            collect("l2", self._asearch_l2(query, self.l2_scope())),
+            collect("l3", asyncio.to_thread(self._search_l3, query)),
+            collect("l4", asyncio.to_thread(self._get_l4_result)),
+            collect("kb", asyncio.to_thread(self._search_kb, query)),
+        )
+        results = sorted((item for layer in layers for item in layer),
+                         key=lambda item: item.score, reverse=True)
+        reranker, candidates = await asyncio.to_thread(self._rerank_candidates, results)
+        if not candidates:
+            return results
+        try:
+            reranked = await reranker.arerank(query, candidates)
+        except Exception as e:
+            log_degraded("rerank", "rerank_raised", exc=e)
+            return results
+        return self._apply_rerank(results, candidates, reranked)
 
     def parallel_recall(self, query: str) -> List[RecallResult]:
         """Run L2 + L3 + L4 in parallel, merge results by score.

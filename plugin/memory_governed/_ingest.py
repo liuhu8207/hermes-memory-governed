@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html as _html
 import logging
@@ -35,6 +36,9 @@ import re as _re
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -165,16 +169,46 @@ def _read_text(path: Path) -> str:
 def fetch_url(url: str, timeout: float = 15.0) -> Dict[str, Any]:
     """抓取 URL 并提取正文。返回 ``{ok, url, title, content, content_type, truncated}``。"""
     url = (url or "").strip()
-    if not url:
-        return {"ok": False, "error": "Missing url"}
-    if not url.lower().startswith(("http://", "https://")):
-        return {"ok": False, "error": f"Unsupported scheme (http/https only): {url}"}
-
+    error = _url_error(url)
+    if error:
+        return error
     try:
         status, body, headers = _http_get(url, timeout)
     except Exception as e:  # noqa: BLE001 — 摄入工具绝不抛给 agent
         log_degraded("ingest", "fetch_failed", detail=url, exc=e)
         return {"ok": False, "error": f"fetch failed: {_safe_str(e)}"}
+    return _url_result(url, status, body, headers)
+
+
+async def afetch_url_text(url: str, timeout: float = 15.0) -> Dict[str, Any]:
+    """抓取 URL 并提取正文。返回 ``{ok, url, title, content, content_type, truncated}``。"""
+    url = (url or "").strip()
+    error = _url_error(url)
+    if error:
+        return error
+    try:
+        import httpx
+    except ImportError:  # silent-ok: value-fallback — fetch_url falls back to urllib
+        return await asyncio.to_thread(fetch_url, url, timeout)
+    try:
+        async with httpx.AsyncClient() as client:
+            r = await client.get(url, timeout=timeout, follow_redirects=True,
+                                 headers={"User-Agent": "hermes-memory-governed/0.1 (+knowledge-base)"})
+    except Exception as e:
+        log_degraded("ingest", "fetch_failed", detail=url, exc=e)
+        return {"ok": False, "error": f"fetch failed: {_safe_str(e)}"}
+    return _url_result(url, r.status_code, r.text, {k.lower(): v for k, v in r.headers.items()})
+
+
+def _url_error(url: str) -> Optional[dict]:
+    if not url:
+        return {"ok": False, "error": "Missing url"}
+    if not url.lower().startswith(("http://", "https://")):
+        return {"ok": False, "error": f"Unsupported scheme (http/https only): {url}"}
+    return None
+
+
+def _url_result(url, status, body, headers):
     if status == 0:
         return {"ok": False, "error": f"fetch failed (network error): {url}"}
     if status >= 400:
@@ -312,67 +346,8 @@ def transcribe_audio(path: str, config: Any, timeout: float = 180.0) -> Dict[str
     ASR 配置在 ``config.asr``（provider/api_key_env/base_url/model/language）。
     依赖 httpx（multipart 上传）；未装或未配置时返回清晰的 ``error``。
     """
-    p = Path((path or "").strip())
-    if not p.exists():
-        return {"ok": False, "error": f"file not found: {path}"}
-
-    asr = getattr(config, "asr", None)
-    base_url = str(getattr(asr, "base_url", "") or "").strip()
-    model = str(getattr(asr, "model", "") or "").strip()
-    if not base_url or not model:
-        return {"ok": False, "error": "ASR not configured (asr.base_url / asr.model)"}
-
-    api_key_env = str(getattr(asr, "api_key_env", "") or "")
-    api_key = env_secret(api_key_env)
-    if not api_key:
-        return {"ok": False, "error": f"ASR api key env not set: {api_key_env}"}
-
-    try:
-        import httpx  # type: ignore
-    except ImportError:  # silent-ok: value-fallback — 可选依赖 httpx 缺失，返回结构化错误信封
-        _report_missing_optional_dep("httpx")
-        return {"ok": False, "error": "transcription requires httpx: pip install httpx"}
-
-    mime = _AUDIO_MIME.get(p.suffix.lower(), "application/octet-stream")
-    endpoint = base_url.rstrip("/") + "/audio/transcriptions"
-    data: Dict[str, Any] = {"model": model}
-    language = str(getattr(asr, "language", "") or "").strip()
-    if language:
-        data["language"] = language
-
-    try:
-        with p.open("rb") as f:
-            audio_bytes = f.read()
-        r = httpx.post(
-            endpoint,
-            headers={"Authorization": f"Bearer {api_key}"},
-            files={"file": (p.name, audio_bytes, mime)},
-            data=data,
-            timeout=timeout,
-        )
-    except Exception as e:  # noqa: BLE001
-        log_degraded("ingest", "transcription_request_failed", detail=endpoint, exc=e)
-        return {"ok": False, "error": f"transcription request failed: {_safe_str(e)}"}
-
-    if r.status_code >= 400:
-        return {"ok": False, "error": f"ASR HTTP {r.status_code}: {r.text[:300]}"}
-    try:
-        payload = r.json()
-        text = payload.get("text", "") or ""
-    except Exception as e:  # noqa: BLE001
-        log_degraded("ingest", "transcription_bad_json", detail=endpoint, exc=e)
-        return {"ok": False, "error": "ASR returned non-JSON response"}
-
-    if not text.strip():
-        return {"ok": False, "error": "ASR returned empty transcript"}
-    text, truncated = _truncate(text)
-    return {
-        "ok": True,
-        "path": str(p),
-        "text": text,
-        "model": model,
-        "truncated": truncated,
-    }
+    request = _prepare_audio(path, config, timeout, chat=False)
+    return _send_audio(request)
 
 
 def _transcribe_chat_audio(path: str, config: Any, timeout: float) -> Dict[str, Any]:
@@ -389,6 +364,20 @@ def _transcribe_chat_audio(path: str, config: Any, timeout: float) -> Dict[str, 
     ``asr.max_encoded_bytes`` —— 3 分钟 wav 原始 5.6MB → base64 7.5MB，会顶到 10MB
     上限。这也让任何 ffmpeg 能解码的输入都能用这个风格。
     """
+    request = _prepare_audio(path, config, timeout, chat=True)
+    return _send_audio(request)
+
+
+@dataclass
+class _AudioRequest:
+    path: Path
+    model: str
+    endpoint: str
+    kwargs: dict
+    chat: bool
+
+
+def _prepare_audio(path, config, timeout, *, chat) -> _AudioRequest | dict:
     p = Path((path or "").strip())
     if not p.exists():
         return {"ok": False, "error": f"file not found: {path}"}
@@ -410,6 +399,29 @@ def _transcribe_chat_audio(path: str, config: Any, timeout: float) -> Dict[str, 
         _report_missing_optional_dep("httpx")
         return {"ok": False, "error": "transcription requires httpx: pip install httpx"}
 
+    if chat:
+        return _prepare_chat_audio(p, asr, model, base_url, api_key, timeout)
+    mime = _AUDIO_MIME.get(p.suffix.lower(), "application/octet-stream")
+    endpoint = base_url.rstrip("/") + "/audio/transcriptions"
+    data: Dict[str, Any] = {"model": model}
+    language = str(getattr(asr, "language", "") or "").strip()
+    if language:
+        data["language"] = language
+
+    try:
+        with p.open("rb") as f:
+            audio_bytes = f.read()
+    except Exception as e:  # noqa: BLE001
+        log_degraded("ingest", "transcription_request_failed", detail=endpoint, exc=e)
+        return {"ok": False, "error": f"transcription request failed: {_safe_str(e)}"}
+
+    return _AudioRequest(p, model, endpoint, {
+        "headers": {"Authorization": f"Bearer {api_key}"},
+        "files": {"file": (p.name, audio_bytes, mime)}, "data": data, "timeout": timeout,
+    }, False)
+
+
+def _prepare_chat_audio(p, asr, model, base_url, api_key, timeout):
     tmp_dir = tempfile.mkdtemp(prefix="hgm_chat_")
     try:
         # 无条件转 mp3（端点的两种可接受格式之一，且体积可控）
@@ -459,26 +471,71 @@ def _transcribe_chat_audio(path: str, config: Any, timeout: float) -> Dict[str, 
             body["asr_options"] = {"language": language}
 
         endpoint = base_url.rstrip("/") + "/chat/completions"
-        try:
-            r = httpx.post(
-                endpoint,
-                headers={"Authorization": f"Bearer {api_key}",
-                         "Content-Type": "application/json"},
-                json=body,
-                timeout=timeout,
-            )
-        except Exception as e:  # noqa: BLE001
-            log_degraded("ingest", "chat_audio_request_failed", detail=endpoint, exc=e)
-            return {"ok": False, "error": f"transcription request failed: {_safe_str(e)}"}
+        return _AudioRequest(p, model, endpoint, {
+            "headers": {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            "json": body, "timeout": timeout,
+        }, True)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        if r.status_code >= 400:
-            return {"ok": False, "error": f"ASR HTTP {r.status_code}: {r.text[:300]}"}
-        try:
-            payload = r.json()
-        except Exception as e:  # noqa: BLE001
-            log_degraded("ingest", "chat_audio_bad_json", detail=endpoint, exc=e)
-            return {"ok": False, "error": "ASR returned non-JSON response"}
 
+def _send_audio(request: _AudioRequest | dict) -> dict:
+    if isinstance(request, dict):
+        return request
+    import httpx
+
+    try:
+        r = httpx.post(request.endpoint, **request.kwargs)
+    except Exception as e:
+        reason = "chat_audio_request_failed" if request.chat else "transcription_request_failed"
+        log_degraded("ingest", reason, detail=request.endpoint, exc=e)
+        return {"ok": False, "error": f"transcription request failed: {_safe_str(e)}"}
+    return _audio_response(request, r)
+
+
+async def _audio_worker(function, *args, **kwargs):
+    # A cancelled caller still owns its temporary directory until the worker exits.
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await worker
+        raise
+
+
+async def _asend_audio(path, config, timeout, *, chat):
+    request = await _audio_worker(_prepare_audio, path, config, timeout, chat=chat)
+    if isinstance(request, dict):
+        return request
+    import httpx
+
+    try:
+        async with httpx.AsyncClient() as client:
+            r = await client.post(request.endpoint, **request.kwargs)
+    except Exception as e:
+        reason = "chat_audio_request_failed" if request.chat else "transcription_request_failed"
+        log_degraded("ingest", reason, detail=request.endpoint, exc=e)
+        return {"ok": False, "error": f"transcription request failed: {_safe_str(e)}"}
+    return _audio_response(request, r)
+
+
+async def atranscribe_audio(path: str, config: Any, timeout: float = 180.0) -> Dict[str, Any]:
+    return await _asend_audio(path, config, timeout, chat=False)
+
+
+def _audio_response(request: _AudioRequest, r: Any) -> dict:
+    if r.status_code >= 400:
+        return {"ok": False, "error": f"ASR HTTP {r.status_code}: {r.text[:300]}"}
+    try:
+        payload = r.json()
+        if not request.chat:
+            text = payload.get("text", "") or ""
+    except Exception as e:
+        reason = "chat_audio_bad_json" if request.chat else "transcription_bad_json"
+        log_degraded("ingest", reason, detail=request.endpoint, exc=e)
+        return {"ok": False, "error": "ASR returned non-JSON response"}
+
+    if request.chat:
         choices = payload.get("choices") or []
         if not choices:
             return {
@@ -499,17 +556,11 @@ def _transcribe_chat_audio(path: str, config: Any, timeout: float) -> Dict[str, 
                 "ok": False,
                 "error": f"ASR returned empty transcript (choices[0] keys: {shape})",
             }
-
-        text, truncated = _truncate(text)
-        return {
-            "ok": True,
-            "path": str(p),
-            "text": text,
-            "model": model,
-            "truncated": truncated,
-        }
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    elif not text.strip():
+        return {"ok": False, "error": "ASR returned empty transcript"}
+    text, truncated = _truncate(text)
+    return {"ok": True, "path": str(request.path), "text": text,
+            "model": request.model, "truncated": truncated}
 
 
 def _transcribe_one(path: str, config: Any, timeout: float) -> Dict[str, Any]:
@@ -725,126 +776,184 @@ def transcribe_audio_auto(path: str, config: Any) -> Dict[str, Any]:
     拿到的文本 —— 因为第 4 段碰到 502 就丢掉整场 50 分钟的会议是不可接受的，而假装
     成功更糟。
     """
+    raw_path = (path or "").strip()
+    if not raw_path:
+        return {"ok": False, "error": "no path given"}
+    tmp_dir = tempfile.mkdtemp(prefix="hgm_asr_")
+    try:
+        plan = _prepare_audio_plan(raw_path, config, tmp_dir)
+        if isinstance(plan, dict):
+            return plan
+        if plan.chunks is None:
+            result = _transcribe_one(plan.work_path, config, plan.timeout)
+            if plan.work_path != raw_path and isinstance(result, dict):
+                result["path"] = str(Path(raw_path))
+            return result
+        transcribe = partial(_transcribe_one, config=config, timeout=plan.timeout)
+        with ThreadPoolExecutor(max_workers=_CHUNK_WORKERS) as pool:
+            results = list(pool.map(transcribe, map(str, plan.chunks)))
+        return _join_chunks(Path(raw_path), config, plan.duration, results)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_CHUNK_WORKERS = 4
+
+
+@dataclass
+class _AudioPlan:
+    work_path: str
+    timeout: float
+    duration: Optional[float]
+    chunks: Optional[List[Path]]
+
+
+def _prepare_audio_plan(raw_path: str, config: Any, tmp_dir: str) -> _AudioPlan | dict:
     asr = getattr(config, "asr", None)
     timeout = _positive_float(getattr(asr, "timeout_seconds", None), 600.0)
     chunk_minutes = _positive_float(getattr(asr, "chunk_minutes", None), 10.0)
     threshold = chunk_minutes * 60.0
 
-    # 空路径：明确报错，而不是退化成对空串的存在性/权限错误
-    raw_path = (path or "").strip()
-    if not raw_path:
-        return {"ok": False, "error": "no path given"}
-
     src = Path(raw_path)
     suffix = src.suffix.lower()
-
-    # 临时目录从一开始就建，finally 里每次都清 —— 归一化和拆段共用它，任何提前
-    # 返回（包括错误分支）都不会漏掉清理。
-    tmp_dir = tempfile.mkdtemp(prefix="hgm_asr_")
-    try:
-        work_path = raw_path
-        if suffix not in _AUDIO_MIME:
-            # 端点解不了的容器：先整体归一化成 mp3（与长度无关）
-            if _ffmpeg_tool("ffmpeg") is None:
-                return {
-                    "ok": False,
-                    "path": str(src),
-                    "error": (
-                        f"unsupported audio container '{suffix or '(none)'}' and "
-                        f"ffmpeg is unavailable to normalise it; install ffmpeg or "
-                        f"set HGM_FFMPEG. Accepted containers: "
-                        f"{', '.join(sorted(_AUDIO_MIME))}"),
-                }
-            try:
-                work_path = str(_transcode_to_mp3(src, tmp_dir))
-            except Exception as e:  # noqa: BLE001
-                log_degraded("ingest", "auto_transcode_failed",
-                             detail=suffix or "(none)", exc=e)
-                return {
-                    "ok": False,
-                    "path": str(src),
-                    "error": (
-                        f"cannot decode '{suffix or '(none)'}' audio "
-                        f"(unsupported by this ffmpeg build?): {_safe_str(e)}"),
-                }
-
-        try:
-            duration = probe_audio_duration(work_path)
-        except Exception as e:  # noqa: BLE001 — 探测绝不该变成一次失败
-            log_degraded("ingest", "duration_probe_failed", detail=work_path, exc=e)
-            logger.debug("duration probe raised for %s: %s", work_path, e)
-            duration = None
-
-        # 时长未知或足够短：单次请求，原样返回（保持历史行为）
-        if duration is None or duration <= threshold:
-            result = _transcribe_one(work_path, config, timeout)
-            # 归一化时转写的是临时 mp3，而那个临时目录马上就会在 finally 里被删。
-            # 把它的路径当作 path 返回，对一个要落库/回读的 agent 毫无意义 —— 信封里
-            # 的 path 永远指调用方传入的那个文件（长录音分支也是这么做的）。
-            if work_path != raw_path and isinstance(result, dict):
-                result["path"] = str(src)
-            return result
-
-        # 长录音：必须有 ffmpeg 才能拆 —— 缺了就说清楚缺什么，而不是等到超时
+    work_path = raw_path
+    if suffix not in _AUDIO_MIME:
+        # 端点解不了的容器：先整体归一化成 mp3（与长度无关）
         if _ffmpeg_tool("ffmpeg") is None:
             return {
                 "ok": False,
                 "path": str(src),
                 "error": (
-                    f"audio is {duration:.0f}s but the split threshold is "
-                    f"{threshold:.0f}s and ffmpeg is unavailable to split it; "
-                    f"install ffmpeg or set HGM_FFMPEG"),
+                    f"unsupported audio container '{suffix or '(none)'}' and "
+                    f"ffmpeg is unavailable to normalise it; install ffmpeg or "
+                    f"set HGM_FFMPEG. Accepted containers: "
+                    f"{', '.join(sorted(_AUDIO_MIME))}"),
             }
-
         try:
-            chunks = split_audio(work_path, threshold, tmp_dir)
+            work_path = str(_transcode_to_mp3(src, tmp_dir))
         except Exception as e:  # noqa: BLE001
-            log_degraded("ingest", "audio_split_failed", detail=str(src), exc=e)
-            return {"ok": False, "path": str(src),
-                    "error": f"audio split failed: {_safe_str(e)}"}
-
-        # 拆段却一个片段都没有：绝不报成功（一个没有内容的成功报告正是本项目
-        # 反复被坑的那类静默失败）
-        if not chunks:
+            log_degraded("ingest", "auto_transcode_failed",
+                         detail=suffix or "(none)", exc=e)
             return {
                 "ok": False,
                 "path": str(src),
-                "text": "",
-                "chunks": 0,
-                "duration_seconds": round(duration, 1),
-                "error": "audio split produced no chunks",
+                "error": (
+                    f"cannot decode '{suffix or '(none)'}' audio "
+                    f"(unsupported by this ffmpeg build?): {_safe_str(e)}"),
             }
 
-        texts: List[str] = []
-        failed: List[tuple] = []
-        for idx, chunk in enumerate(chunks):
-            r = _transcribe_one(str(chunk), config, timeout)
-            if r.get("ok"):
-                piece = str(r.get("text") or "").strip()
-                if piece:
-                    texts.append(piece)
-                    continue
-            failed.append((idx, str(r.get("error") or "unknown error")))
+    try:
+        duration = probe_audio_duration(work_path)
+    except Exception as e:  # noqa: BLE001 — 探测绝不该变成一次失败
+        log_degraded("ingest", "duration_probe_failed", detail=work_path, exc=e)
+        logger.debug("duration probe raised for %s: %s", work_path, e)
+        duration = None
 
-        text, truncated = _truncate("\n\n".join(texts))
-        result: Dict[str, Any] = {
-            # 成功必须同时满足：没有失败段，且确实拿到了文本
-            "ok": (not failed) and bool(texts),
+    # 时长未知或足够短：单次请求，原样返回（保持历史行为）
+    if duration is None or duration <= threshold:
+        return _AudioPlan(work_path, timeout, duration, None)
+
+    # 长录音：必须有 ffmpeg 才能拆 —— 缺了就说清楚缺什么，而不是等到超时
+    if _ffmpeg_tool("ffmpeg") is None:
+        return {
+            "ok": False,
             "path": str(src),
-            "text": text,
-            "model": str(getattr(asr, "model", "") or ""),
-            "truncated": truncated,
-            "chunks": len(chunks),
-            "duration_seconds": round(duration, 1),
+            "error": (
+                f"audio is {duration:.0f}s but the split threshold is "
+                f"{threshold:.0f}s and ffmpeg is unavailable to split it; "
+                f"install ffmpeg or set HGM_FFMPEG"),
         }
-        if failed:
-            total = len(chunks)
-            result["partial"] = True
-            # 1-based：chunks_failed:[3] 挨着 chunks:7 会被读成「七个里的第三个」，
-            # 而它其实是第 4 个；字段只给人和读错误的 agent 看，必须人类可读。
-            result["chunks_failed"] = [i + 1 for i, _ in failed]
-            result["error"] = "; ".join(
-                f"chunk {i + 1}/{total} failed: {err}" for i, err in failed)
-        return result
+
+    try:
+        chunks = split_audio(work_path, threshold, tmp_dir)
+    except Exception as e:  # noqa: BLE001
+        log_degraded("ingest", "audio_split_failed", detail=str(src), exc=e)
+        return {"ok": False, "path": str(src),
+                "error": f"audio split failed: {_safe_str(e)}"}
+
+    # 拆段却一个片段都没有：绝不报成功（一个没有内容的成功报告正是本项目
+    # 反复被坑的那类静默失败）
+    if not chunks:
+        return {
+            "ok": False,
+            "path": str(src),
+            "text": "",
+            "chunks": 0,
+            "duration_seconds": round(duration, 1),
+            "error": "audio split produced no chunks",
+        }
+
+    return _AudioPlan(work_path, timeout, duration, chunks)
+
+
+def _join_chunks(src, config, duration, results):
+    asr = getattr(config, "asr", None)
+    texts: List[str] = []
+    failed: List[tuple] = []
+    for idx, r in enumerate(results):
+        if r.get("ok"):
+            piece = str(r.get("text") or "").strip()
+            if piece:
+                texts.append(piece)
+                continue
+        failed.append((idx, str(r.get("error") or "unknown error")))
+
+    text, truncated = _truncate("\n\n".join(texts))
+    result: Dict[str, Any] = {
+        # 成功必须同时满足：没有失败段，且确实拿到了文本
+        "ok": (not failed) and bool(texts),
+        "path": str(src),
+        "text": text,
+        "model": str(getattr(asr, "model", "") or ""),
+        "truncated": truncated,
+        "chunks": len(results),
+        "duration_seconds": round(duration, 1),
+    }
+    if failed:
+        total = len(results)
+        result["partial"] = True
+        # 1-based：chunks_failed:[3] 挨着 chunks:7 会被读成「七个里的第三个」，
+        # 而它其实是第 4 个；字段只给人和读错误的 agent 看，必须人类可读。
+        result["chunks_failed"] = [i + 1 for i, _ in failed]
+        result["error"] = "; ".join(
+            f"chunk {i + 1}/{total} failed: {err}" for i, err in failed)
+    return result
+
+
+async def _atranscribe_one(path: str, config: Any, timeout: float) -> dict:
+    asr = getattr(config, "asr", None)
+    if str(getattr(asr, "api_style", "") or "").strip() == "chat_audio":
+        return await _asend_audio(path, config, timeout, chat=True)
+    return await atranscribe_audio(path, config, timeout=timeout)
+
+
+async def atranscribe_audio_auto(path: str, config: Any) -> Dict[str, Any]:
+    raw_path = (path or "").strip()
+    if not raw_path:
+        return {"ok": False, "error": "no path given"}
+    tmp_dir = tempfile.mkdtemp(prefix="hgm_asr_")
+    try:
+        plan = await _audio_worker(_prepare_audio_plan, raw_path, config, tmp_dir)
+        if isinstance(plan, dict):
+            return plan
+        if plan.chunks is None:
+            result = await _atranscribe_one(plan.work_path, config, plan.timeout)
+            if plan.work_path != raw_path and isinstance(result, dict):
+                result["path"] = str(Path(raw_path))
+            return result
+        slots = asyncio.Semaphore(_CHUNK_WORKERS)
+
+        async def transcribe(chunk):
+            async with slots:
+                return await _atranscribe_one(str(chunk), config, plan.timeout)
+
+        tasks = [asyncio.create_task(transcribe(chunk)) for chunk in plan.chunks]
+        try:
+            results = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return _join_chunks(Path(raw_path), config, plan.duration, results)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

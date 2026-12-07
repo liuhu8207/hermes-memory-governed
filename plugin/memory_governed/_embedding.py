@@ -26,6 +26,7 @@ keeps existing vectors usable. Switching to a DIFFERENT model requires
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import threading
@@ -349,6 +350,43 @@ class EmbeddingService:
 
         return self._align(vectors, len(normalized))
 
+    async def aembed(self, texts: str | List[str]) -> Optional[List[float]] | List[Optional[List[float]]]:
+        """Embed one string or a batch, preserving the corresponding sync result shape."""
+        single = isinstance(texts, str)
+        if single and not texts.strip():
+            return None
+        batch = [texts] if single else texts
+        if not batch:
+            return []
+        normalized = [self._sanitize("" if t is None else str(t)) for t in batch]
+        try:
+            if not self._available:
+                vectors = []
+            elif self._backend is not None:
+                vectors = await asyncio.to_thread(self._locked_encode, normalized)
+            else:
+                import httpx
+
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(
+                        f"{self._api_base_url}/embeddings",
+                        json={"model": self._api_model,
+                              "input": normalized if len(normalized) > 1 else normalized[0]},
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        timeout=self.API_TIMEOUT_SECONDS,
+                    )
+                vectors = self._parse_embeddings(response, len(normalized))
+        except Exception as e:
+            self._last_error = f"aembed failed: {_safe_str(e)}"
+            log_degraded("embedding", "aembed_failed", exc=e)
+            vectors = []
+        aligned = self._align(vectors, len(normalized))
+        return aligned[0] if single else aligned
+
+    def _locked_encode(self, texts: List[str]) -> List[Optional[List[float]]]:
+        with self._call_lock:
+            return self._encode_local(texts)
+
     # -- 探测 ------------------------------------------------------------
 
     def _probe(self) -> None:
@@ -517,12 +555,16 @@ class EmbeddingService:
             headers={"Authorization": f"Bearer {self._api_key}"},
             timeout=self.API_TIMEOUT_SECONDS,
         )
+        return self._parse_embeddings(response, len(texts))
+
+    @staticmethod
+    def _parse_embeddings(response: Any, count: int) -> List[Optional[List[float]]]:
         response.raise_for_status()
         data = (response.json() or {}).get("data")
         if not isinstance(data, list):
             raise ValueError("unexpected embeddings response: 'data' is not a list")
 
-        ordered: List[Optional[List[float]]] = [None] * len(texts)
+        ordered: List[Optional[List[float]]] = [None] * count
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -530,8 +572,8 @@ class EmbeddingService:
             if not vector:
                 continue
             index = item.get("index")
-            position = index if isinstance(index, int) and 0 <= index < len(texts) else None
-            if position is None and len(texts) == 1:
+            position = index if isinstance(index, int) and 0 <= index < count else None
+            if position is None and count == 1:
                 position = 0
             if position is not None:
                 ordered[position] = [float(x) for x in vector]
