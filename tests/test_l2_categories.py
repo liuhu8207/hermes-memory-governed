@@ -30,4 +30,13 @@ def test_legacy_categories_normalize_to_controlled_values():
     assert normalize_legacy_category("life") == "user"
     assert normalize_legacy_category("hgm-ops") == "meta"
     assert normalize_legacy_category("environment") == "environment"
+    assert normalize_legacy_category("infrastructure") == "environment"
+    assert normalize_legacy_category("network") == "environment"
+    assert normalize_legacy_category("troubleshooting") == "workflow"
+    assert normalize_legacy_category("connector") == "tooling"
     assert normalize_legacy_category("unknown") == ""
+
+
+def test_bare_plugin_word_does_not_misclassify_as_meta():
+    text = "MSF MosDNS switch 插件响应 POST /plugins/switch2/post 回写配置"
+    assert classify_fact_category(text) != "meta"

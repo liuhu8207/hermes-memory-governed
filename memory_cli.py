@@ -2372,8 +2372,14 @@ def cmd_remember(config: dict, text: str, agent: str,
     cleaned = plugin_module("_text").sanitize_utf8(cleaned)
     resolved_project = (infer_project() if project is None
                         else normalize_project(project))
+    cats = plugin_module("_categories")
+    raw_category = str(category or "").strip()
+    resolved_category = cats.normalize_legacy_category(raw_category)
+    if not resolved_category or resolved_category == "other":
+        inferred_cat = cats.classify_fact_category(cleaned)
+        resolved_category = inferred_cat if inferred_cat != "other" else "other"
 
-    base = {"agent": agent, "category": category, "project": resolved_project}
+    base = {"agent": agent, "category": resolved_category, "project": resolved_project}
 
     # 凭据 fail-closed（净化漏斗第 2 步）：与 kb-add 同一闸门。凭据**拒绝**
     # 而不是脱敏后写入 —— 脱敏后的句子通常已无信息量，而凭据策略要求它
@@ -2504,7 +2510,7 @@ def cmd_remember(config: dict, text: str, agent: str,
     dim = len(vector)
     row = {
         "content": cleaned,
-        "category": category or "other",
+        "category": resolved_category,
         "source": "external-write",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
         "vector": vector,

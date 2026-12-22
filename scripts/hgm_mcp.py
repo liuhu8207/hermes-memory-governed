@@ -159,7 +159,11 @@ TOOLS = [
                             "description": "Project to attribute it to. Omit to infer from the "
                                            "working directory; pass \"\" for a fact that holds "
                                            "everywhere (hosts, topology, credential locations)."},
-                "category": {"type": "string", "description": "Free-form label (default: other)."},
+                "category": {"type": "string",
+                             "description": ("Controlled category: environment / user / "
+                                             "tooling / workflow / reference / project / "
+                                             "synthesis / meta. Legacy/free-form labels "
+                                             "are normalized automatically (default: inferred or other).")},
                 "dry_run": {"type": "boolean",
                             "description": "Run the gate and report the verdict without writing."},
                 "session_id": {"type": "string",

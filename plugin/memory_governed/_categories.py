@@ -9,7 +9,7 @@ CONTROLLED_CATEGORIES = tuple(KB_CATEGORIES)
 
 _META = (
     "hermes-memory-governed", "hgm", "memory_cli", "共享记忆", "mcp",
-    "governed", "plugin", "检索", "知识库", "l2", "l3", "写入质量门",
+    "governed", "governed plugin", "检索", "知识库", "l2", "l3", "写入质量门",
 )
 _USER = (
     "我喜欢", "我偏好", "我习惯", "用户偏好", "用户画像", "偏好",
@@ -52,6 +52,15 @@ _LEGACY = {
     "ops-setup": "environment",
     "hgm-setup": "meta",
     "开源项目评估": "reference",
+    "infrastructure": "environment",
+    "infra-health": "environment",
+    "network": "environment",
+    "network-baseline": "environment",
+    "hardware": "environment",
+    "diagnostics": "environment",
+    "troubleshooting": "workflow",
+    "connector": "tooling",
+    "配置变更/订阅治理": "tooling",
 }
 
 
