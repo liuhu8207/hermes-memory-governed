@@ -23,6 +23,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,6 +33,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 from hermes_env import bootstrap, env_path, setup_logging
+from l3_fts import fts_columns, integrity, mirror_diff, rebuild_fts
 
 HERMES_HOME = bootstrap(__file__)
 
@@ -207,18 +209,14 @@ def _count_l2(path: Path) -> dict:
 
 
 def _count_l3(db_path: Path) -> dict:
-    conn = sqlite3.connect("file:%s?mode=ro" % db_path.as_posix(), uri=True)
-    try:
-        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        result = integrity(conn)
         messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-        try:
-            fts = conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
-        except sqlite3.Error:  # silent-ok: already-reported — fts=None 写进结果，表示旧库没有 FTS 表
-            fts = None
-        return {"integrity": integrity, "messages": int(messages),
-                "fts_rows": fts}
-    finally:
-        conn.close()
+        fields = fts_columns(conn)
+        rows = conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0] if fields else None
+        diff = mirror_diff(conn, fields)._asdict() if fields and result == "ok" else None
+        return {"integrity": result, "messages": messages, "fts_rows": rows, "fts_mirror": diff}
 
 
 def _count_vault(root: Path) -> dict:
@@ -337,32 +335,26 @@ def main() -> int:
             result["error"] = "restored L2 table is missing required columns"
 
         l3_check = result["checks"].get("l3") or {}
-        if l3_check and l3_check.get("integrity") != "ok":
+        if l3_check and (l3_check["integrity"] != "ok" or
+                         any((l3_check["fts_mirror"] or {}).values())):
             # FTS5 的倒排索引可以从 messages 重建；这是**恢复副本**上的修复，
             # 不碰源备份。若重建后仍不 ok，才是真的恢复失败。
             restored_l3 = root / "l3" / "l3.db"
             try:
-                conn = sqlite3.connect(str(restored_l3))
-                try:
-                    conn.execute(
-                        "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
-                    conn.commit()
-                finally:
-                    conn.close()
+                with closing(sqlite3.connect(restored_l3)) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    rebuild_fts(conn)
                 after = _count_l3(restored_l3)
                 l3_check["fts_rebuilt_in_restore"] = True
-                l3_check["integrity_after_rebuild"] = after.get("integrity")
-                message = ("restored L3 FTS index was malformed and was "
-                           "rebuilt (the source backup needs the same repair)")
+                l3_check["integrity_after_rebuild"] = after["integrity"]
+                l3_check["fts_mirror_after_rebuild"] = after["fts_mirror"]
+                message = ("restored L3 FTS index needed repair and was rebuilt "
+                           "from messages (the source backup needs the same repair)")
                 if args.allow_repair:
                     result.setdefault("warnings", []).append(message)
                 else:
                     result["ok"] = False
                     result["error"] = message
-                if after.get("integrity") != "ok":
-                    result["ok"] = False
-                    result["error"] = ("restored L3 still fails integrity "
-                                       "after FTS rebuild")
             except Exception as e:  # silent-ok: already-reported — 收敛进 result["error"]
                 result["ok"] = False
                 result["error"] = ("restored L3 FTS repair failed: %s"

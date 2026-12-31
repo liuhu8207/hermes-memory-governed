@@ -31,7 +31,7 @@ class RecallConfig:
     #: Maximum hits from one L3 session after ranking. 0 = unlimited (legacy).
     l3_max_per_session: int = 0
     l2_max_results: int = 15
-    parallel_timeout_seconds: float = 2.0
+    parallel_timeout_seconds: float = 5.0
     #: L2（向量语义层）**专用**的最低相关分阈值；``0.0`` = 关闭（沿用
     #: :data:`_recall.MIN_SCORE`，保持历史行为不变）。
     #:

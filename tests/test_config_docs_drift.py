@@ -59,6 +59,10 @@ def _field_names(cls) -> set:
 
 
 class TestExampleCoversEveryCodeField:
+    def test_example_uses_the_code_default_for_recall_timeout(self):
+        assert (_example()["recall"]["parallel_timeout_seconds"]
+                == _config.RecallConfig().parallel_timeout_seconds)
+
     @pytest.mark.parametrize("cls_name", sorted(SECTION_KEY))
     def test_every_field_is_listed(self, cls_name):
         """示例配置要么写出该键，要么文档写明它靠默认值。"""

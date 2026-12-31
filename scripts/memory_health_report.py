@@ -17,10 +17,12 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 from hermes_env import bootstrap, env_path, setup_logging
+from l3_fts import fts_columns, integrity, mirror_diff
 
 logger = setup_logging("health_report")
 
@@ -111,81 +113,47 @@ def check_l2(h: HealthCheck):
 
 
 def check_l3(h: HealthCheck):
-    """Check L3 SQLite."""
-    l3_db = MEMORY_DIR / "l3" / "l3.db"
+    """Check SQLite and compare the FTS mirror in one read-only snapshot."""
+    l3_db = env_path("L3_DB_PATH", MEMORY_DIR / "l3" / "l3.db")
     if not l3_db.exists():
         h.check("L3 SQLite", False, "database not found")
         return
 
     try:
-        conn = sqlite3.connect(f"file:{l3_db}?mode=ro", uri=True)
-        tables = [r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()]
+        with closing(sqlite3.connect(l3_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("BEGIN")
+            result = integrity(conn)
+            h.check("L3 SQLite", result == "ok", result)
 
-        h.check("L3 SQLite", True, f"{len(tables)} tables")
-
-        if "messages" in tables:
             count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
             h.check("L3 messages", True, f"{count} rows")
             if count:
-                largest = conn.execute(
+                session_id, size = conn.execute(
                     "SELECT session_id, COUNT(*) AS n FROM messages "
                     "GROUP BY session_id ORDER BY n DESC LIMIT 1"
                 ).fetchone()
-                if largest:
-                    share = largest[1] / count
-                    detail = (f"largest {largest[0] or '?'}: "
-                              f"{largest[1]}/{count} ({share:.1%})")
-                    if share >= 0.5 and count >= 500:
-                        h.check_warning("L3 session balance", detail)
-                    else:
-                        h.check("L3 session balance", True, detail)
-
-        if "messages_fts" in tables:
-            h.check("L3 FTS5", True, "indexed")
-            # Existence is not the invariant. The write path mirrors every row,
-            # but nothing re-checks it afterwards — so a delete issued outside
-            # the product (an ad-hoc ``DELETE FROM messages``), or a mirror that
-            # failed quietly, leaves the two tables diverged with **no symptom
-            # anywhere**. The direction that matters is "in messages, not in the
-            # index": that text can never be found again, which is the outcome
-            # ``_sync``'s own docstring calls data loss rather than a
-            # debug-level curiosity.
-            #
-            # Measured 2026-09-18: this store held exactly one FTS-only orphan
-            # and no component reported it. Previously the report printed
-            # "indexed" and stopped.
-            try:
-                unsearchable = conn.execute(
-                    "SELECT COUNT(*) FROM messages m WHERE NOT EXISTS ("
-                    "  SELECT 1 FROM messages_fts f"
-                    "  WHERE f.session_id = m.session_id AND f.content = m.content)"
-                ).fetchone()[0]
-                orphans = conn.execute(
-                    "SELECT COUNT(*) FROM messages_fts f WHERE NOT EXISTS ("
-                    "  SELECT 1 FROM messages m"
-                    "  WHERE m.session_id = f.session_id AND m.content = f.content)"
-                ).fetchone()[0]
-                if unsearchable:
-                    h.check("L3 FTS mirror", False,
-                            f"{unsearchable} 行在 messages 里但不在索引里 —— "
-                            f"这些内容再也搜不到")
-                elif orphans:
-                    h.check_warning(
-                        "L3 FTS mirror",
-                        f"{orphans} 行只在索引里（源已删除）—— 检索仍会返回原文，"
-                        f"但源记录已不在，说明有一次未经产品的删除")
+                share = size / count
+                detail = f"largest {session_id or '?'}: {size}/{count} ({share:.1%})"
+                if share >= 0.5 and count >= 500:
+                    h.check_warning("L3 session balance", detail)
                 else:
-                    n = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                    h.check("L3 FTS mirror", True, f"{n} 行两侧一致")
-            except Exception as e:  # noqa: BLE001 — a check must not break the report
-                h.check_warning("L3 FTS mirror", f"无法校验: {e}")
-        else:
-            h.check_warning("L3 FTS5", "not created")
+                    h.check("L3 session balance", True, detail)
 
-        conn.close()
-    except Exception as e:
+            fields = fts_columns(conn)
+            if not fields:
+                h.check_warning("L3 FTS5", "not created")
+                return
+            h.check("L3 FTS5", result == "ok", "indexed" if result == "ok" else result)
+            diff = mirror_diff(conn, fields)
+            if diff.missing_ids or diff.mismatched_rows:
+                h.check("L3 FTS mirror", False,
+                        f"missing IDs: {diff.missing_ids}, extra IDs: {diff.extra_ids}, "
+                        f"mismatched rows: {diff.mismatched_rows}")
+            elif diff.extra_ids:
+                h.check_warning("L3 FTS mirror", f"{diff.extra_ids} index IDs have no message")
+            else:
+                h.check("L3 FTS mirror", True, f"IDs and content match for {count} rows")
+    except (sqlite3.Error, OSError) as e:
         h.check("L3 SQLite", False, str(e))
 
 

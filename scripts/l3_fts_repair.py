@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Check and repair the L3 SQLite FTS5 index.
 
-``PRAGMA integrity_check`` can report ``malformed inverted index for FTS5``
-while plain SELECTs still work: the shadow index drifted from the rows. The fix
-is a full FTS rebuild (``INSERT INTO messages_fts(messages_fts) VALUES('rebuild')``)
-after a byte-level backup.
+Detect structural damage and drift from messages, then replay the source table
+with the original message IDs after taking a consistent SQLite backup.
 
 Usage:
     python scripts/l3_fts_repair.py --dry-run
@@ -15,16 +13,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
-from typing import Optional
+import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from hermes_env import bootstrap, env_path, setup_logging
+from l3_fts import fts_columns, integrity, mirror_diff, rebuild_fts
 
 HERMES_HOME = bootstrap(__file__)
 
@@ -52,25 +54,28 @@ L3_DB_PATH = env_path("L3_DB_PATH", MEMORY_DIR / "l3" / "l3.db")
 BACKUP_DIR = env_path("L3_BACKUP_DIR", MEMORY_DIR / "l3_backups")
 
 
-def _integrity(path: Path) -> str:
-    conn = sqlite3.connect("file:%s?mode=ro" % path.as_posix(), uri=True)
-    try:
-        return str(conn.execute("PRAGMA integrity_check").fetchone()[0])
-    finally:
-        conn.close()
+def _status(conn: sqlite3.Connection) -> tuple[str, dict[str, int] | None]:
+    result = integrity(conn)
+    fields = fts_columns(conn) if result == "ok" else ()
+    return result, mirror_diff(conn, fields)._asdict() if fields else None
 
 
 def _backup(path: Path, kind: str = "pre_fts_repair") -> Path:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
-    dest = BACKUP_DIR / ("l3_%s_%s.db" % (kind, stamp))
-    src = sqlite3.connect(str(path))
-    dst = sqlite3.connect(str(dest))
+    fd, name = tempfile.mkstemp(prefix=f"l3_{kind}_{stamp}_", suffix=".partial", dir=BACKUP_DIR)
+    os.close(fd)
+    partial = Path(name)
+    dest = partial.with_suffix(".db")
     try:
-        src.backup(dst)
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as src, \
+             closing(sqlite3.connect(partial)) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check(messages)").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("Backup messages table failed integrity check")
+        partial.rename(dest)
     finally:
-        dst.close()
-        src.close()
+        partial.unlink(missing_ok=True)
     return dest
 
 
@@ -90,22 +95,26 @@ def main() -> int:
                           "path": str(L3_DB_PATH)}, indent=2))
         return 1
 
-    before = _integrity(L3_DB_PATH)
-    if before == "ok":
-        if args.snapshot:
-            snapshot = _backup(L3_DB_PATH, kind="post_fts_repair")
-            print(json.dumps({"ok": True, "changed": False,
-                              "integrity": before,
-                              "snapshot": str(snapshot)}, indent=2))
-        else:
-            print(json.dumps({"ok": True, "changed": False,
-                              "integrity": before}, indent=2))
-        return 0
-
+    db_uri = L3_DB_PATH.resolve().as_uri()
+    try:
+        with closing(sqlite3.connect(db_uri + "?mode=ro", uri=True)) as conn:
+            conn.execute("BEGIN")
+            before, diff = _status(conn)
+    except (sqlite3.Error, OSError) as exc:
+        log_degraded("l3_fts_repair", "inspection_failed", exc=exc)
+        print(json.dumps({"ok": False, "changed": False, "error": "inspection failed"}, indent=2))
+        return 1
+    healthy = before == "ok" and diff is not None and not any(diff.values())
+    out = {"ok": True, "changed": False, "integrity": before, "mirror": diff}
     if args.dry_run:
-        print(json.dumps({"ok": True, "dry_run": True, "changed": False,
-                          "integrity": before,
-                          "action": "would rebuild messages_fts"}, indent=2))
+        if not healthy:
+            out["action"] = "would rebuild messages_fts from messages"
+        print(json.dumps(dict(out, dry_run=True), indent=2))
+        return 0
+    if healthy:
+        if args.snapshot:
+            out["snapshot"] = str(_backup(L3_DB_PATH, kind="post_fts_repair"))
+        print(json.dumps(out, indent=2))
         return 0
 
     if not args.yes:
@@ -125,17 +134,33 @@ def main() -> int:
             print("aborted")
             return 1
 
-    backup = _backup(L3_DB_PATH)
-    conn = sqlite3.connect(str(L3_DB_PATH))
+    backup = None
     try:
-        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
-        conn.commit()
-    finally:
-        conn.close()
+        with closing(sqlite3.connect(db_uri + "?mode=rw", uri=True, timeout=15)) as conn, conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("BEGIN IMMEDIATE")
+            before, diff = _status(conn)
+            if before == "ok" and diff is not None and not any(diff.values()):
+                print(json.dumps({"ok": True, "changed": False, "integrity": before,
+                                  "mirror": diff}, indent=2))
+                return 0
+            # The write lock prevents changes between the backup and the repair.
+            backup = _backup(L3_DB_PATH)
+            rebuild_fts(conn)
+            after, repaired_diff = _status(conn)
+    except (sqlite3.Error, OSError) as exc:
+        log_degraded("l3_fts_repair", "repair_failed", exc=exc)
+        print(json.dumps({"ok": False, "changed": False, "error": "repair failed",
+                          "backup": str(backup) if backup else ""}, indent=2))
+        return 1
 
-    after = _integrity(L3_DB_PATH)
-    post_snapshot = (_backup(L3_DB_PATH, kind="post_fts_repair")
-                     if after == "ok" else None)
+    try:
+        post_snapshot = _backup(L3_DB_PATH, kind="post_fts_repair")
+    except (sqlite3.Error, OSError) as exc:
+        log_degraded("l3_fts_repair", "post_repair_backup_failed", exc=exc)
+        print(json.dumps({"ok": False, "changed": True, "after": after,
+                          "backup": str(backup), "error": "post-repair backup failed"}, indent=2))
+        return 1
     removed = []
     for pattern in ("l3_pre_fts_repair_*.db", "l3_post_fts_repair_*.db"):
         backups = sorted(BACKUP_DIR.glob(pattern),
@@ -147,13 +172,13 @@ def main() -> int:
             except OSError:  # silent-ok: already-reported — 清理失败不影响修复结果
                 pass
 
-    out = {"ok": after == "ok", "changed": True,
-           "before": before, "after": after,
+    out = {"ok": True, "changed": True, "before": before, "after": after,
+           "mirror_before": diff, "mirror_after": repaired_diff,
            "backup": str(backup),
-           "post_repair_snapshot": str(post_snapshot) if post_snapshot else "",
+           "post_repair_snapshot": str(post_snapshot),
            "pruned": removed}
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if out["ok"] else 1
+    return 0
 
 
 if __name__ == "__main__":

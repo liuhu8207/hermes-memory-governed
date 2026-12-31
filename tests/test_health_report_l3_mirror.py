@@ -44,7 +44,7 @@ def _load():
     return module
 
 
-def _make_l3(root: Path, rows, fts_only=()) -> None:
+def _make_l3(root: Path, rows, fts_only=()) -> Path:
     """Build an L3 database at ``root/l3/l3.db``.
 
     ``rows`` are mirrored into both tables; ``fts_only`` are inserted into the
@@ -67,6 +67,7 @@ def _make_l3(root: Path, rows, fts_only=()) -> None:
                      " VALUES (?,?,?,?)", (text, role, sess, "1.0"))
     conn.commit()
     conn.close()
+    return d / "l3.db"
 
 
 @pytest.fixture
@@ -107,6 +108,34 @@ class TestTheMirrorIsVerified:
         assert "L3 FTS mirror" in h.errors, (
             "源表有、索引没有 —— 这正是会被永久搜不到的那类，必须算 error")
         assert not h.warnings
+
+    def test_indexed_duplicate_does_not_hide_a_missing_id(self, report):
+        mod, root = report
+        path = _make_l3(root, [("s", "user", "same message")])
+        with sqlite3.connect(path) as conn:
+            conn.execute("INSERT INTO messages SELECT 42, session_id, role, content,"
+                         " timestamp, metadata, hash FROM messages WHERE id = 1")
+        h = _run(mod)
+        assert "L3 FTS mirror" in h.errors
+        check = next(c for c in h.checks if c["name"] == "L3 FTS mirror")
+        assert "missing IDs: 1" in check["detail"]
+
+    def test_a_matching_id_with_different_payload_is_an_error(self, report):
+        mod, root = report
+        path = _make_l3(root, [("s", "user", "hello")])
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE messages_fts SET role = 'assistant' WHERE rowid = 1")
+        h = _run(mod)
+        assert "L3 FTS mirror" in h.errors
+
+    def test_structural_index_corruption_is_an_error_even_if_all_ids_match(self, report):
+        mod, root = report
+        path = _make_l3(root, [("s", "user", "hello")])
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE messages_fts_data SET block = x'FF' WHERE id = 10")
+        h = _run(mod)
+        assert "L3 SQLite" in h.errors
+        assert any("malformed" in c["detail"] for c in h.checks if not c["ok"])
 
     def test_an_index_only_row_is_a_warning_not_an_error(self, report):
         """The shape found in the real store: searchable, but its source is gone."""

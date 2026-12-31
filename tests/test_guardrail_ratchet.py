@@ -45,7 +45,7 @@ BASELINE = {
     "l4_persona_daily.py": (7, 0),
     "meeting_recap.py": (4, 0),
     "memory_dream.py": (4, 0),
-    "memory_health_report.py": (6, 3),
+    "memory_health_report.py": (5, 2),
     "memory_pipeline.py": (1, 0),
     "memory_promote.py": (2, 0),
     "obsidian_sync.py": (5, 1),

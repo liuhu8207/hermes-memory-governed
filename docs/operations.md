@@ -98,14 +98,19 @@ Pass `--allow-repair` to downgrade that to a warning while investigating.
 > The restored tree contains a **full plaintext copy of L3**. Keep it only as
 > long as necessary.
 
-If an older L3 backup reports `malformed inverted index for FTS5`, the drill
-rebuilds the index **in the restored copy** and reports it as a warning. Repair
-the live archive with:
+The daily health report checks SQLite integrity and compares the L3 FTS row IDs
+and payload with `messages`. If a restored backup has FTS corruption or mirror
+drift, the drill rebuilds the index **in the restored copy**. Repair the live
+archive with:
 
 ```bash
 python scripts/l3_fts_repair.py --dry-run
 python scripts/l3_fts_repair.py --yes       # makes its own backup first
 ```
+
+The repair replays `messages.id` as the FTS row ID and validates the index and
+its mirror before committing. An FTS5 `rebuild` alone reindexes the existing FTS
+content, so it cannot recover messages that were never mirrored.
 
 ## Silent-Exception Audit
 

@@ -73,6 +73,23 @@ def test_restore_drill_verifies_all_three_stores(drill_env, capsys, tmp_path):
     assert not drills.exists() or not list(drills.iterdir())
 
 
+def test_restore_drill_detects_and_repairs_missing_fts_ids(drill_env, monkeypatch, capsys):
+    backup = drill_env.MEMORY_DIR / "l3_backups" / "l3_pre_redact_test.db"
+    conn = sqlite3.connect(backup)
+    conn.execute("INSERT INTO messages VALUES (42, 'not indexed')")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(sys, "argv", ["restore_drill.py", "--allow-repair"])
+
+    assert drill_env.main() == 0
+    out = capsys.readouterr().out
+    assert '"fts_rebuilt_in_restore": true' in out
+    assert '"integrity_after_rebuild": "ok"' in out
+    conn = sqlite3.connect(backup)
+    assert conn.execute("SELECT rowid FROM messages_fts").fetchall() == [(1,)]
+    conn.close()
+
+
 def test_latest_vault_backup_can_live_outside_wiki(tmp_path, monkeypatch):
     mod = _load()
     wiki = tmp_path / "wiki"
